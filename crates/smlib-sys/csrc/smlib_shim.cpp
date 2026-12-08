@@ -64,6 +64,16 @@
 #include <unordered_map>
 #include <vector>
 
+namespace fs2cad::shim {
+
+bool build_orthonormal_frame(
+    const double origin[3], const double x_axis[3], const double y_axis[3],
+    SmAxis2Placement& out_frame);
+int32_t create_curve_from_input(const SmShimCurveInput& in, SmCurve*& out_curve);
+void delete_curve_array(SmTArray<SmCurve*>& curves);
+
+} // namespace fs2cad::shim
+
 namespace {
 
 constexpr size_t kMaxTrailBytes = 4096;
@@ -216,29 +226,6 @@ using namespace fs2cad::shim;
 
 namespace {
 
-bool build_orthonormal_frame(
-    const double origin[3],
-    const double x_axis[3],
-    const double y_axis[3],
-    SmAxis2Placement& out_frame
-) {
-    if (!finite3(origin) || !finite3(x_axis) || !finite3(y_axis)) {
-        return false;
-    }
-    SmVector3d x(x_axis[0], x_axis[1], x_axis[2]);
-    if (x.Unitize() != SM_SUCCESS) {
-        return false;
-    }
-    SmVector3d y(y_axis[0], y_axis[1], y_axis[2]);
-    // Gram-Schmidt orthogonalize y against x
-    y = y - x * x.Dot(y);
-    if (y.Unitize() != SM_SUCCESS) {
-        return false;
-    }
-    const SmPoint3d org(origin[0], origin[1], origin[2]);
-    return out_frame.SetCanonical(org, x, y) == SM_SUCCESS;
-}
-
 SmVector3d unit_normal_or(const SmVector3d& v, const SmVector3d& fallback) {
     const double len = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
     if (!std::isfinite(len) || len <= 1e-30) {
@@ -263,87 +250,6 @@ SmVector3d poly_vertex_normal(SmPolyVertex* vertex, SmFace* original, const SmVe
         }
     }
     return avg;
-}
-
-int32_t create_curve_from_input(const SmShimCurveInput& in, SmCurve*& out_curve) {
-    out_curve = nullptr;
-    SmContext* ctx = SmApiGetOrCreateContext();
-    if (!ctx) {
-        return SM_SHIM_ERR_NOT_INITIALIZED;
-    }
-
-    if (in.kind == SM_CURVE_INPUT_LINE) {
-        if (!finite3(in.p0) || !finite3(in.p1)) {
-            return SM_SHIM_ERR_INVALID_INPUT;
-        }
-        const SmPoint3d p0(in.p0[0], in.p0[1], in.p0[2]);
-        const SmPoint3d p1(in.p1[0], in.p1[1], in.p1[2]);
-        if (p0.DistanceBetween(p1) <= SM_EFF_ZERO) {
-            return SM_SHIM_ERR_INVALID_INPUT;
-        }
-        SmLine* line = nullptr;
-        const SmApiStatus st = SmApiCreateLineSegment(p0, p1, line);
-        if (st != SM_SUCCESS || !line) {
-            delete line;
-            return (st != SM_SUCCESS) ? static_cast<int32_t>(st) : SM_SHIM_ERR;
-        }
-        out_curve = line;
-        return SM_SHIM_SUCCESS;
-    }
-
-    if (in.kind == SM_CURVE_INPUT_CIRCLE_ARC) {
-        if (!std::isfinite(in.radius) || in.radius <= SM_EFF_ZERO ||
-            !std::isfinite(in.start_deg) || !std::isfinite(in.end_deg)) {
-            return SM_SHIM_ERR_INVALID_INPUT;
-        }
-        SmAxis2Placement frame;
-        if (!build_orthonormal_frame(in.p0, in.p1, in.y_axis, frame)) {
-            return SM_SHIM_ERR_INVALID_INPUT;
-        }
-        double a0 = in.start_deg;
-        double a1 = in.end_deg;
-        if (a1 <= a0) {
-            a1 += 360.0;
-        }
-        double span = a1 - a0;
-        if (span <= 1e-9 || span > 360.0 + 1e-7) {
-            return SM_SHIM_ERR_INVALID_INPUT;
-        }
-        if (span > 360.0) {
-            a1 = a0 + 360.0;
-        }
-        // Shift into [-360, 360] required by SmCircle::CreateCanonical.
-        while (a0 < -360.0) {
-            a0 += 360.0;
-            a1 += 360.0;
-        }
-        while (a1 > 360.0) {
-            a0 -= 360.0;
-            a1 -= 360.0;
-        }
-        if (a0 < -360.0 || a1 > 360.0) {
-            return SM_SHIM_ERR_INVALID_INPUT;
-        }
-        const SmExtent1d interval(a0, a1);
-        SmCircle* circle = nullptr;
-        const SmStatus st = SmCircle::CreateCanonical(*ctx, frame, in.radius, circle, &interval, nullptr);
-        if (st != SM_SUCCESS || !circle) {
-            delete circle;
-            return (st != SM_SUCCESS) ? static_cast<int32_t>(st) : SM_SHIM_ERR;
-        }
-        out_curve = circle;
-        return SM_SHIM_SUCCESS;
-    }
-
-    return SM_SHIM_ERR_INVALID_INPUT;
-}
-
-void delete_curve_array(SmTArray<SmCurve*>& curves) {
-    for (ULONG i = 0; i < curves.GetSize(); ++i) {
-        delete curves[i];
-        curves[i] = nullptr;
-    }
-    curves.ReSet();
 }
 
 } // namespace

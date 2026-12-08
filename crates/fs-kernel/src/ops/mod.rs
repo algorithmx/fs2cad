@@ -170,10 +170,10 @@ fn backed(curve: &CurveInput, along: [f64; 3], back: f64) -> CurveInput {
             point[2] - back * along[2],
         ]
     };
-    match *curve {
+    match curve {
         CurveInput::Line { start, end } => CurveInput::Line {
-            start: set_back(start),
-            end: set_back(end),
+            start: set_back(*start),
+            end: set_back(*end),
         },
         CurveInput::CircleArc {
             center,
@@ -183,12 +183,40 @@ fn backed(curve: &CurveInput, along: [f64; 3], back: f64) -> CurveInput {
             start_deg,
             end_deg,
         } => CurveInput::CircleArc {
-            center: set_back(center),
+            center: set_back(*center),
+            x_axis: *x_axis,
+            y_axis: *y_axis,
+            radius: *radius,
+            start_deg: *start_deg,
+            end_deg: *end_deg,
+        },
+        CurveInput::EllipseArc {
+            center,
             x_axis,
             y_axis,
-            radius,
+            major_radius,
+            minor_radius,
             start_deg,
             end_deg,
+        } => CurveInput::EllipseArc {
+            center: set_back(*center),
+            x_axis: *x_axis,
+            y_axis: *y_axis,
+            major_radius: *major_radius,
+            minor_radius: *minor_radius,
+            start_deg: *start_deg,
+            end_deg: *end_deg,
+        },
+        CurveInput::FitSpline {
+            points,
+            parameters,
+            start_derivative,
+            end_derivative,
+        } => CurveInput::FitSpline {
+            points: points.iter().map(|point| set_back(*point)).collect(),
+            parameters: parameters.clone(),
+            start_derivative: *start_derivative,
+            end_derivative: *end_derivative,
         },
     }
 }

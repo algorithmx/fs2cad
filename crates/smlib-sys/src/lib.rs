@@ -50,6 +50,8 @@ pub const SM_CURVE_OTHER: u32 = 5;
 
 pub const SM_CURVE_INPUT_LINE: u32 = 0;
 pub const SM_CURVE_INPUT_CIRCLE_ARC: u32 = 1;
+pub const SM_CURVE_INPUT_ELLIPSE_ARC: u32 = 2;
+pub const SM_CURVE_INPUT_FIT_SPLINE: u32 = 3;
 
 #[repr(C)]
 pub struct SmShimBrep {
@@ -60,13 +62,18 @@ pub struct SmShimBrep {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SmShimCurveInput {
     pub kind: u32,
-    pub _pad: u32,
+    pub point_count: u32,
     pub p0: [f64; 3],
     pub p1: [f64; 3],
     pub y_axis: [f64; 3],
     pub radius: f64,
     pub start_deg: f64,
     pub end_deg: f64,
+    pub radius2: f64,
+    pub points: *const f64,
+    pub parameters: *const f64,
+    pub start_derivative: *const f64,
+    pub end_derivative: *const f64,
 }
 
 #[repr(C)]

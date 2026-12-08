@@ -1762,10 +1762,10 @@ pub(crate) fn transform_region(region: &Region, matrix: &[f64; 16]) -> Option<Re
         .map(|curve| {
             curve
                 .iter()
-                .map(|curve| match *curve {
+                .map(|curve| match curve {
                     CurveInput::Line { start, end } => Some(CurveInput::Line {
-                        start: transform_point(start, matrix),
-                        end: transform_point(end, matrix),
+                        start: transform_point(*start, matrix),
+                        end: transform_point(*end, matrix),
                     }),
                     CurveInput::CircleArc {
                         center,
@@ -1775,28 +1775,69 @@ pub(crate) fn transform_region(region: &Region, matrix: &[f64; 16]) -> Option<Re
                         start_deg,
                         end_deg,
                     } => {
-                        let (x, y) = (linear(x_axis), linear(y_axis));
+                        let (x, y) = (linear(*x_axis), linear(*y_axis));
                         let (lx, ly) = (
                             x.iter().map(|c| c * c).sum::<f64>().sqrt(),
                             y.iter().map(|c| c * c).sum::<f64>().sqrt(),
                         );
                         let orthogonal = x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>().abs();
-                        // The image is a circle if the two axes stay
-                        // perpendicular and of one length.
                         (lx > 0.0
                             && ly > 0.0
                             && (lx * ly).is_finite()
                             && orthogonal <= 1e-9 * lx * ly
                             && (lx - ly).abs() <= 1e-9 * lx)
                             .then(|| CurveInput::CircleArc {
-                                center: transform_point(center, matrix),
+                                center: transform_point(*center, matrix),
                                 x_axis: x.map(|c| c / lx),
                                 y_axis: y.map(|c| c / ly),
                                 radius: radius * lx,
-                                start_deg,
-                                end_deg,
+                                start_deg: *start_deg,
+                                end_deg: *end_deg,
                             })
                     }
+                    CurveInput::EllipseArc {
+                        center,
+                        x_axis,
+                        y_axis,
+                        major_radius,
+                        minor_radius,
+                        start_deg,
+                        end_deg,
+                    } => {
+                        let (x, y) = (linear(*x_axis), linear(*y_axis));
+                        let (lx, ly) = (
+                            x.iter().map(|c| c * c).sum::<f64>().sqrt(),
+                            y.iter().map(|c| c * c).sum::<f64>().sqrt(),
+                        );
+                        let orthogonal = x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>().abs();
+                        (lx > 0.0
+                            && ly > 0.0
+                            && (lx * ly).is_finite()
+                            && orthogonal <= 1e-9 * lx * ly)
+                            .then(|| CurveInput::EllipseArc {
+                                center: transform_point(*center, matrix),
+                                x_axis: x.map(|c| c / lx),
+                                y_axis: y.map(|c| c / ly),
+                                major_radius: major_radius * lx,
+                                minor_radius: minor_radius * ly,
+                                start_deg: *start_deg,
+                                end_deg: *end_deg,
+                            })
+                    }
+                    CurveInput::FitSpline {
+                        points,
+                        parameters,
+                        start_derivative,
+                        end_derivative,
+                    } => Some(CurveInput::FitSpline {
+                        points: points
+                            .iter()
+                            .map(|point| transform_point(*point, matrix))
+                            .collect(),
+                        parameters: parameters.clone(),
+                        start_derivative: start_derivative.map(linear),
+                        end_derivative: end_derivative.map(linear),
+                    }),
                 })
                 .collect::<Option<Vec<_>>>()
         })

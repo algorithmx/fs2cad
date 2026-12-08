@@ -1,4 +1,5 @@
 use crate::brep::BBox3;
+pub use crate::brep::CurveInput;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SurfaceKind {
@@ -50,68 +51,6 @@ impl CurveKind {
             smlib_sys::SM_CURVE_BSPLINE => Self::BSpline,
             smlib_sys::SM_CURVE_OTHER => Self::Other,
             _ => Self::Unknown,
-        }
-    }
-}
-
-/// Curve specification passed into `SmBrep::planar_face_from_loops` and `SmBrep::linear_sweep`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum CurveInput {
-    Line {
-        start: [f64; 3],
-        end: [f64; 3],
-    },
-    CircleArc {
-        center: [f64; 3],
-        x_axis: [f64; 3],
-        y_axis: [f64; 3],
-        radius: f64,
-        start_deg: f64,
-        end_deg: f64,
-    },
-}
-
-impl CurveInput {
-    pub fn full_circle(center: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3], radius: f64) -> Self {
-        Self::CircleArc {
-            center,
-            x_axis,
-            y_axis,
-            radius,
-            start_deg: 0.0,
-            end_deg: 360.0,
-        }
-    }
-
-    pub(crate) fn to_ffi(self) -> smlib_sys::SmShimCurveInput {
-        match self {
-            Self::Line { start, end } => smlib_sys::SmShimCurveInput {
-                kind: smlib_sys::SM_CURVE_INPUT_LINE,
-                _pad: 0,
-                p0: start,
-                p1: end,
-                y_axis: [0.0; 3],
-                radius: 0.0,
-                start_deg: 0.0,
-                end_deg: 0.0,
-            },
-            Self::CircleArc {
-                center,
-                x_axis,
-                y_axis,
-                radius,
-                start_deg,
-                end_deg,
-            } => smlib_sys::SmShimCurveInput {
-                kind: smlib_sys::SM_CURVE_INPUT_CIRCLE_ARC,
-                _pad: 0,
-                p0: center,
-                p1: x_axis,
-                y_axis,
-                radius,
-                start_deg,
-                end_deg,
-            },
         }
     }
 }

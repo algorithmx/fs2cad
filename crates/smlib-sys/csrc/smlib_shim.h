@@ -52,19 +52,26 @@ typedef enum SmShimCurveKind {
 } SmShimCurveKind;
 
 typedef enum SmShimCurveInputKind {
-    SM_CURVE_INPUT_LINE       = 0,
-    SM_CURVE_INPUT_CIRCLE_ARC = 1
+    SM_CURVE_INPUT_LINE        = 0,
+    SM_CURVE_INPUT_CIRCLE_ARC  = 1,
+    SM_CURVE_INPUT_ELLIPSE_ARC = 2,
+    SM_CURVE_INPUT_FIT_SPLINE  = 3
 } SmShimCurveInputKind;
 
 typedef struct SmShimCurveInput {
     uint32_t kind;
-    uint32_t _pad;
-    double   p0[3];        // LINE: start; CIRCLE_ARC: center
-    double   p1[3];        // LINE: end;   CIRCLE_ARC: x_axis
-    double   y_axis[3];    // CIRCLE_ARC: y_axis
-    double   radius;       // CIRCLE_ARC: radius
-    double   start_deg;    // CIRCLE_ARC: start angle in degrees
-    double   end_deg;      // CIRCLE_ARC: end angle in degrees
+    uint32_t point_count;   // FIT_SPLINE: number of xyz triples in points
+    double   p0[3];         // LINE: start; CIRCLE_ARC/ELLIPSE_ARC: center
+    double   p1[3];         // LINE: end;   CIRCLE_ARC/ELLIPSE_ARC: x_axis
+    double   y_axis[3];     // CIRCLE_ARC/ELLIPSE_ARC: y_axis
+    double   radius;        // CIRCLE_ARC: radius; ELLIPSE_ARC: x radius
+    double   start_deg;     // CIRCLE_ARC/ELLIPSE_ARC: start angle in degrees
+    double   end_deg;       // CIRCLE_ARC/ELLIPSE_ARC: end angle in degrees
+    double   radius2;       // ELLIPSE_ARC: y radius
+    const double* points;             // FIT_SPLINE: xyz triples, borrowed for the call
+    const double* parameters;         // FIT_SPLINE: optional point_count parameters
+    const double* start_derivative;   // FIT_SPLINE: optional xyz derivative
+    const double* end_derivative;     // FIT_SPLINE: optional xyz derivative
 } SmShimCurveInput;
 
 typedef struct SmShimBrep SmShimBrep;

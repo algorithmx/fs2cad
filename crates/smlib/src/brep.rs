@@ -7,7 +7,7 @@ use std::ptr::NonNull;
 use crate::error::{check_status, Result, SmError, SmStatus};
 use crate::init_context;
 use crate::tess::{RawTriMeshGuard, TessParams, TriMesh};
-use crate::topology::{CurveInput, RawSnapshotGuard, TopoSnapshot};
+use crate::topology::{RawSnapshotGuard, TopoSnapshot};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MassProperties {
@@ -23,6 +23,141 @@ pub struct MassProperties {
 pub struct BBox3 {
     pub min: [f64; 3],
     pub max: [f64; 3],
+}
+
+/// Curve specification passed into `SmBrep::planar_face_from_loops` and `SmBrep::linear_sweep`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CurveInput {
+    Line {
+        start: [f64; 3],
+        end: [f64; 3],
+    },
+    CircleArc {
+        center: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+        radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+    EllipseArc {
+        center: [f64; 3],
+        x_axis: [f64; 3],
+        y_axis: [f64; 3],
+        major_radius: f64,
+        minor_radius: f64,
+        start_deg: f64,
+        end_deg: f64,
+    },
+    FitSpline {
+        points: Vec<[f64; 3]>,
+        parameters: Option<Vec<f64>>,
+        start_derivative: Option<[f64; 3]>,
+        end_derivative: Option<[f64; 3]>,
+    },
+}
+
+impl CurveInput {
+    pub fn full_circle(center: [f64; 3], x_axis: [f64; 3], y_axis: [f64; 3], radius: f64) -> Self {
+        Self::CircleArc {
+            center,
+            x_axis,
+            y_axis,
+            radius,
+            start_deg: 0.0,
+            end_deg: 360.0,
+        }
+    }
+
+    fn to_ffi(&self) -> FfiCurveInput {
+        let mut raw = smlib_sys::SmShimCurveInput::default();
+        let mut points = Vec::new();
+        let mut parameters = Vec::new();
+        let mut start_derivative = Vec::new();
+        let mut end_derivative = Vec::new();
+        match self {
+            Self::Line { start, end } => {
+                raw.kind = smlib_sys::SM_CURVE_INPUT_LINE;
+                raw.p0 = *start;
+                raw.p1 = *end;
+            }
+            Self::CircleArc {
+                center,
+                x_axis,
+                y_axis,
+                radius,
+                start_deg,
+                end_deg,
+            } => {
+                raw.kind = smlib_sys::SM_CURVE_INPUT_CIRCLE_ARC;
+                raw.p0 = *center;
+                raw.p1 = *x_axis;
+                raw.y_axis = *y_axis;
+                raw.radius = *radius;
+                raw.start_deg = *start_deg;
+                raw.end_deg = *end_deg;
+            }
+            Self::EllipseArc {
+                center,
+                x_axis,
+                y_axis,
+                major_radius,
+                minor_radius,
+                start_deg,
+                end_deg,
+            } => {
+                raw.kind = smlib_sys::SM_CURVE_INPUT_ELLIPSE_ARC;
+                raw.p0 = *center;
+                raw.p1 = *x_axis;
+                raw.y_axis = *y_axis;
+                raw.radius = *major_radius;
+                raw.radius2 = *minor_radius;
+                raw.start_deg = *start_deg;
+                raw.end_deg = *end_deg;
+            }
+            Self::FitSpline {
+                points: input_points,
+                parameters: input_parameters,
+                start_derivative: input_start,
+                end_derivative: input_end,
+            } => {
+                raw.kind = smlib_sys::SM_CURVE_INPUT_FIT_SPLINE;
+                raw.point_count = u32::try_from(input_points.len()).unwrap_or(0);
+                points = input_points
+                    .iter()
+                    .flat_map(|point| point.iter().copied())
+                    .collect();
+                raw.points = points.as_ptr();
+                if let Some(input_parameters) = input_parameters {
+                    parameters = input_parameters.clone();
+                    raw.parameters = parameters.as_ptr();
+                }
+                if let Some(input_start) = input_start {
+                    start_derivative = input_start.to_vec();
+                    raw.start_derivative = start_derivative.as_ptr();
+                }
+                if let Some(input_end) = input_end {
+                    end_derivative = input_end.to_vec();
+                    raw.end_derivative = end_derivative.as_ptr();
+                }
+            }
+        }
+        FfiCurveInput {
+            raw,
+            _points: points,
+            _parameters: parameters,
+            _start_derivative: start_derivative,
+            _end_derivative: end_derivative,
+        }
+    }
+}
+
+pub(crate) struct FfiCurveInput {
+    pub raw: smlib_sys::SmShimCurveInput,
+    _points: Vec<f64>,
+    _parameters: Vec<f64>,
+    _start_derivative: Vec<f64>,
+    _end_derivative: Vec<f64>,
 }
 
 /// Owned, single-threaded RAII wrapper around an SMLib `SmBrep`.
@@ -115,7 +250,7 @@ impl SmBrep {
             ));
         }
         let mut counts = Vec::with_capacity(loops.len());
-        let mut flat = Vec::new();
+        let mut owned = Vec::new();
         for lp in loops {
             if lp.is_empty() {
                 return Err(SmError::new(
@@ -124,10 +259,11 @@ impl SmBrep {
                 ));
             }
             counts.push(len_u32(lp.len(), "planar_face_from_loops loop")?);
-            for &c in lp {
-                flat.push(c.to_ffi());
+            for curve in lp {
+                owned.push(curve.to_ffi());
             }
         }
+        let flat: Vec<_> = owned.iter().map(|curve| curve.raw).collect();
         let mut out = std::ptr::null_mut();
         let st = unsafe {
             smlib_sys::sm_create_planar_face_from_loops(
@@ -154,7 +290,8 @@ impl SmBrep {
                 "linear_sweep requires at least one curve",
             ));
         }
-        let ffi_curves: Vec<_> = curves.iter().copied().map(CurveInput::to_ffi).collect();
+        let owned: Vec<_> = curves.iter().map(CurveInput::to_ffi).collect();
+        let ffi_curves: Vec<_> = owned.iter().map(|curve| curve.raw).collect();
         let mut out = std::ptr::null_mut();
         let st = unsafe {
             smlib_sys::sm_linear_sweep(
