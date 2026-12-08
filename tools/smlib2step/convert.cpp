@@ -48,6 +48,8 @@
 #include <Geom_Circle.hxx>
 #include <Geom_BSplineCurve.hxx>
 #include <Geom2d_BSplineCurve.hxx>
+#include <Geom2d_Line.hxx>
+#include <gp_Ax2d.hxx>
 #include <IntCurvesFace_ShapeIntersector.hxx>
 #include <IntCurveSurface_IntersectionPoint.hxx>
 #include <TColgp_Array1OfPnt.hxx>
@@ -417,6 +419,141 @@ bool face_surface_is_outward(const SmFace* f) {
     return true; // open face or no region info: keep the natural orientation
 }
 
+// A missing edgeuse UV trim curve, derived exactly from the 3D edge curve and
+// the face surface (SMLib's RebuildUVTrimCurves skips the planar faces a
+// swept hole cuts — probed 2026-12-08, WORKLOG #012). Covers the M0/M1 kinds:
+// lines and circles on planes, lines on cylinders, each with the pcurve
+// parameterized exactly as the 3D edge. Anything else is a named error.
+Handle(Geom2d_Curve) derive_pcurve(SmEdge* e, SmFace* f, std::string& err) {
+    const SmCurve* c3 = e->GetCurve();
+    const SmSurface* surf = f->GetSurface();
+    if (!c3 || !surf) {
+        err = "no edge curve or face surface to derive a pcurve from";
+        return nullptr;
+    }
+    const SM_TYPE ct = c3->GetType();
+    const SM_TYPE st = surf->GetType();
+    const SmExtent1d ivl = e->GetInterval();
+    const double t0 = ivl.GetMin();
+    const double t1 = ivl.GetMax();
+    if (st == SmPlane_TYPE) {
+        const SmPlane* pl = static_cast<const SmPlane*>(surf);
+        const SmAxis2Placement& pos = pl->GetPosition();
+        const SmVector3d& o = pos.GetOriginRef();
+        const SmVector3d& x = pos.GetXAxisRef();
+        const SmVector3d& y = pos.GetYAxisRef();
+        const SmVector3d& n = pos.GetZAxis();
+        auto to2d = [&](const SmVector3d& v) -> gp_Pnt2d {
+            return gp_Pnt2d((v.x - o.x) * x.x + (v.y - o.y) * x.y + (v.z - o.z) * x.z,
+                            (v.x - o.x) * y.x + (v.y - o.y) * y.y + (v.z - o.z) * y.z);
+        };
+        auto dir2d = [&](const SmVector3d& v) -> gp_Dir2d {
+            const double dx = v.x * x.x + v.y * x.y + v.z * x.z;
+            const double dy = v.x * y.x + v.y * y.y + v.z * y.z;
+            return gp_Dir2d(dx, dy);
+        };
+        if (ct == SmLine_TYPE) {
+            const SmLine* l = static_cast<const SmLine*>(c3);
+            SmPoint3d pt;
+            SmVector3d d;
+            if (l->GetCanonical(pt, d) != SM_SUCCESS) {
+                err = "SmLine::GetCanonical failed";
+                return nullptr;
+            }
+            return new Geom2d_Line(to2d(pt), dir2d(d));
+        }
+        if (ct == SmCircle_TYPE) {
+            const SmCircle* ci = static_cast<const SmCircle*>(c3);
+            SmAxis2Placement cpos;
+            double r = 0.0;
+            if (ci->GetCanonical(cpos, r) != SM_SUCCESS) {
+                err = "SmCircle::GetCanonical failed";
+                return nullptr;
+            }
+            const SmVector3d& c = cpos.GetOriginRef();
+            const SmVector3d& x0 = cpos.GetXAxisRef();
+            const SmVector3d& cn = cpos.GetZAxis();
+            // Exact degree-2 rational circle (9 poles, weights 1 and 1/sqrt2,
+            // knots at the quarters, multiplicities 3,2,2,2,3): the parameter
+            // is linear in the edge's angle and the pole order encodes the
+            // traversal direction. The natural 2D traversal matches the 3D
+            // circle when the circle normal opposes the plane normal (rot90
+            // in UV maps to -n x X0). Full circles only.
+            const double dx = x0.x * x.x + x0.y * x.y + x0.z * x.z;
+            const double dy = x0.x * y.x + x0.y * y.y + x0.z * y.z;
+            const gp_Pnt2d c2 = to2d(c);
+            const bool natural = cn.x * n.x + cn.y * n.y + cn.z * n.z < 0.0;
+            const double sgn = natural ? 1.0 : -1.0;
+            // The pcurve's parameter range must be the edge's own (the kernel's
+            // swept edges run t in [0,1]): the angle is 2*pi*(t-t0)/(t1-t0).
+            const double span = t1 - t0;
+            TColgp_Array1OfPnt2d poles(1, 9);
+            TColStd_Array1OfReal weights(1, 9);
+            TColStd_Array1OfReal knots(1, 5);
+            TColStd_Array1OfInteger mults(1, 5);
+            for (Standard_Integer i = 0; i < 9; ++i) {
+                const double ang = sgn * static_cast<double>(i) * M_PI / 4.0;
+                const double ca = std::cos(ang), sa = std::sin(ang);
+                poles.SetValue(i + 1,
+                               gp_Pnt2d(c2.X() + r * (ca * dx - sa * dy),
+                                        c2.Y() + r * (ca * dy + sa * dx)));
+                weights.SetValue(i + 1, (i % 2 == 0) ? 1.0 : std::sqrt(0.5));
+            }
+            const double quarter = span / 4.0;
+            const double kv[5] = {t0, t0 + quarter, t0 + 2.0 * quarter,
+                                  t0 + 3.0 * quarter, t1};
+            const Standard_Integer mv[5] = {3, 2, 2, 2, 3};
+            for (Standard_Integer k = 0; k < 5; ++k) {
+                knots.SetValue(k + 1, kv[k]);
+                mults.SetValue(k + 1, mv[k]);
+            }
+            return new Geom2d_BSplineCurve(poles, weights, knots, mults, 2);
+        }
+        err = "cannot derive a planar pcurve for this edge curve type";
+        return nullptr;
+    }
+    if (st == SmCylinder_TYPE) {
+        const SmCylinder* cy = static_cast<const SmCylinder*>(surf);
+        SmAxis2Placement cpos;
+        double r = 0.0;
+        if (cy->GetCanonical(cpos, r) != SM_SUCCESS) {
+            err = "SmCylinder::GetCanonical failed";
+            return nullptr;
+        }
+        const SmVector3d& o = cpos.GetOriginRef();
+        const SmVector3d& x = cpos.GetXAxisRef();
+        const SmVector3d& y = cpos.GetYAxisRef();
+        const SmVector3d& z = cpos.GetZAxis();
+        auto to_uv = [&](const SmVector3d& v) -> gp_Pnt2d {
+            const double vx = v.x - o.x, vy = v.y - o.y, vz = v.z - o.z;
+            const double rx = vx * x.x + vy * x.y + vz * x.z;
+            const double ry = vx * y.x + vy * y.y + vz * y.z;
+            return gp_Pnt2d(std::atan2(ry, rx), vx * z.x + vy * z.y + vz * z.z);
+        };
+        if (ct == SmLine_TYPE) {
+            const SmLine* l = static_cast<const SmLine*>(c3);
+            SmPoint3d pt;
+            SmVector3d d;
+            if (l->GetCanonical(pt, d) != SM_SUCCESS) {
+                err = "SmLine::GetCanonical failed";
+                return nullptr;
+            }
+            const gp_Pnt2d uv0 = to_uv(pt);
+            const double vd = d.x * z.x + d.y * z.y + d.z * z.z;
+            if (std::fabs(d.x * x.x + d.y * x.y + d.z * x.z) > 1.0e-9 ||
+                std::fabs(d.x * y.x + d.y * y.y + d.z * y.z) > 1.0e-9) {
+                err = "a cylinder seam whose curve is not parallel to the axis";
+                return nullptr;
+            }
+            return new Geom2d_Line(uv0, gp_Dir2d(0.0, vd));
+        }
+        err = "cannot derive a cylindrical pcurve for this edge curve type";
+        return nullptr;
+    }
+    err = "cannot derive a pcurve on this surface kind";
+    return nullptr;
+}
+
 // Point-in-solid by ray parity: count intersections of a fixed-direction ray
 // with every face (2D classification inside the face's wires), parity decides.
 // Orientation-free, so it works whatever state the brep's faceuse/region data
@@ -635,7 +772,19 @@ TopoDS_Shape smbrep_to_topo(SmBrep* b, std::string& err) {
                     }
                     std::string pc_err;
                     Handle(Geom2d_Curve) pc2 = uv_to_geom2d(pc, pc_err);
-                    if (fparam.rescale_uv && !pc2.IsNull()) {
+                    const bool derived = pc2.IsNull() && pc == nullptr;
+                    if (derived) {
+                        // SMLib left this use without a UV trim (the planar
+                        // faces of a swept hole's rim): derive it exactly.
+                        pc2 = derive_pcurve(e, f, pc_err);
+                    }
+                    if (pc2.IsNull()) {
+                        err = "face " + std::to_string(static_cast<unsigned long>(i)) +
+                              " edge " +
+                              std::to_string(static_cast<unsigned long>(at - 1)) + ": " + pc_err;
+                        return TopoDS_Shape();
+                    }
+                    if (fparam.rescale_uv && !derived && !pc2.IsNull()) {
                         Handle(Geom2d_BSplineCurve) bpc =
                             Handle(Geom2d_BSplineCurve)::DownCast(pc2);
                         if (!bpc.IsNull()) {
@@ -672,25 +821,25 @@ TopoDS_Shape smbrep_to_topo(SmBrep* b, std::string& err) {
         // face interior along +n / -n is classified by orientation-free ray
         // parity against all faces; the direction whose point lies OUTSIDE the
         // solid is the outward normal. Falls back to the faceuse-region query
-        // when the test is inconclusive. The signed volume in write_step then
-        // guards against a globally inverted result.
+        // when the test is inconclusive. write_step then reverses an
+        // inside-out shell, and swaps every ADVANCED_FACE sense when the
+        // written file still reads back with a negative volume (ADR-024).
         const ULONG nfaces = faces.GetSize();
         std::vector<bool> outward(nfaces, true);
+        std::vector<bool> parity_decided(nfaces, false);
         for (ULONG i = 0; i < nfaces; ++i) {
             outward[i] = face_surface_is_outward(faces[i]);
         }
-        // Interior sample point per face: the centroid of the largest loop's
-        // pcurve polygon, evaluated through the surface.
+        // Faces that carry SMLib UV trims: the outer-loop centroid, which the
+        // M0.5 solids (including fillets) were validated with.
         for (ULONG i = 0; i < nfaces; ++i) {
             SmFace* f = faces[i];
             SmSurface* s = f->GetSurface();
             if (!s) {
                 continue;
             }
-            // Largest loop = the outer loop; its polygon centroid in UV.
             double best = -1.0;
             double cu = 0.0, cv = 0.0;
-            // Rebuild the loop polygons from the face's boundary loops.
             {
                 SmTArray<ULONG> counts;
                 SmTArray<SmEdge*> loop_edges;
@@ -771,13 +920,11 @@ TopoDS_Shape smbrep_to_topo(SmBrep* b, std::string& err) {
             if (n.X() * n.X() + n.Y() * n.Y() + n.Z() * n.Z() < 1.0e-30) {
                 continue;
             }
-            double loop_diag = std::sqrt(best);
-            const double delta = 1.0e-4 * loop_diag;
+            const double delta = 1.0e-4 * std::sqrt(best);
             const gp_Pnt qplus(p.X() + n.X() * delta, p.Y() + n.Y() * delta,
                                p.Z() + n.Z() * delta);
             const gp_Pnt qminus(p.X() - n.X() * delta, p.Y() - n.Y() * delta,
                                 p.Z() - n.Z() * delta);
-            // Ray length: cover the whole body plus margin.
             double diag = 1.0;
             SmPoint3d bmin, bmax;
             if (SmApiBrepBoundingBox(b, FALSE, bmin, bmax) == SM_SUCCESS) {
@@ -787,8 +934,95 @@ TopoDS_Shape smbrep_to_topo(SmBrep* b, std::string& err) {
             const bool in_plus = point_is_inside(tfaces, qplus, ray_len);
             const bool in_minus = point_is_inside(tfaces, qminus, ray_len);
             if (in_plus != in_minus) {
-                // The outside point's direction is the outward normal.
                 outward[i] = !in_plus;
+                parity_decided[i] = true;
+            }
+        }
+        // Faces the parity could not decide: for the failure class this tool
+        // has met (a cylindrical face of a swept body whose region seed says
+        // outward — probed WORKLOG #012), the hole-or-boss test decides: a ray
+        // just beyond the cylinder's far cap along the axis is OUTSIDE the
+        // body exactly when the cylinder is a hole (material outside, outward
+        // toward the axis = opposite the surface normal). A blind hole would
+        // fool this test; none exists in the M0/M1 envelope.
+        for (ULONG i = 0; i < nfaces; ++i) {
+            if (parity_decided[i] || !outward[i]) {
+                continue;
+            }
+            SmFace* f = faces[i];
+            if (!f->GetSurface() || f->GetSurface()->GetType() != SmCylinder_TYPE) {
+                continue;
+            }
+            const SmCylinder* cy = static_cast<const SmCylinder*>(f->GetSurface());
+            SmAxis2Placement cpos;
+            double cr = 0.0;
+            if (cy->GetCanonical(cpos, cr) != SM_SUCCESS) {
+                continue;
+            }
+            const SmVector3d& ax = cpos.GetZAxis();
+            SmTArray<ULONG> counts;
+            SmTArray<SmEdge*> loop_edges;
+            SmTArray<SmOrientType> loop_orients;
+            if (SmApiFaceGetBoundaryLoops(f, counts, loop_edges, loop_orients) != SM_SUCCESS) {
+                continue;
+            }
+            // The rim circle centres, in axial order; test beyond the far one.
+            // A solid cylinder's lateral face reads "hole" to the point test
+            // too, so the test applies only when a rim is adjacent to a face
+            // with several loops (a plate with a hole in it — or a boss on a
+            // plate, whose beyond-the-cap point is inside the boss).
+            double far_ax = -1.0e300;
+            SmVector3d far_center{0.0, 0.0, 0.0};
+            bool have_rim = false;
+            bool rim_touches_multi_loop_face = false;
+            for (ULONG k = 0; k < loop_edges.GetSize(); ++k) {
+                SmEdge* e = loop_edges[k];
+                if (!e->GetCurve() || e->GetCurve()->GetType() != SmCircle_TYPE) {
+                    continue;
+                }
+                SmTArray<SmFace*> rim_faces;
+                e->GetFaces(rim_faces);
+                for (ULONG rf = 0; rf < rim_faces.GetSize(); ++rf) {
+                    if (rim_faces[rf] == f) {
+                        continue;
+                    }
+                    SmTArray<ULONG> rcounts;
+                    SmTArray<SmEdge*> redges;
+                    SmTArray<SmOrientType> rorients;
+                    if (SmApiFaceGetBoundaryLoops(rim_faces[rf], rcounts, redges, rorients) ==
+                            SM_SUCCESS &&
+                        rcounts.GetSize() >= 2) {
+                        rim_touches_multi_loop_face = true;
+                    }
+                }
+                const SmCircle* ci = static_cast<const SmCircle*>(e->GetCurve());
+                SmAxis2Placement cipos;
+                double cir = 0.0;
+                if (ci->GetCanonical(cipos, cir) != SM_SUCCESS) {
+                    continue;
+                }
+                const SmVector3d& cc = cipos.GetOriginRef();
+                const double axc = cc.x * ax.x + cc.y * ax.y + cc.z * ax.z;
+                if (axc > far_ax) {
+                    far_ax = axc;
+                    far_center = cc;
+                    have_rim = true;
+                }
+            }
+            if (!have_rim || !rim_touches_multi_loop_face) {
+                continue;
+            }
+            SmPoint3d bmin, bmax;
+            double diag = 1.0;
+            if (SmApiBrepBoundingBox(b, FALSE, bmin, bmax) == SM_SUCCESS) {
+                diag = dist3(bmin, bmax);
+            }
+            const double delta = 1.0e-3 * (diag + 1.0);
+            const gp_Pnt q(far_center.x + ax.x * delta, far_center.y + ax.y * delta,
+                           far_center.z + ax.z * delta);
+            const bool beyond_is_inside = point_is_inside(tfaces, q, 3.0 * (diag + 1.0));
+            if (!beyond_is_inside) {
+                outward[i] = false;
             }
         }
         TopoDS_Shell sh;

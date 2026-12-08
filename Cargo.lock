@@ -74,6 +74,8 @@ name = "fs-verify"
 version = "0.1.0"
 dependencies = [
  "fs-export",
+ "fs-interp",
+ "fs-kernel",
  "serde",
  "serde_json",
  "smlib",
@@ -85,6 +87,7 @@ version = "0.1.0"
 dependencies = [
  "fs-export",
  "fs-interp",
+ "fs-kernel",
  "fs-syntax",
  "fs-verify",
  "serde_json",

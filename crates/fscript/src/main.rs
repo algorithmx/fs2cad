@@ -71,6 +71,10 @@ const USAGE: &str = "usage:
   fscript build --smb <file>[:<name>]... --out <dir> [--step] [--stl] [--report]
                                    [--reproducible] [--keep-smb] [--smlib2step <bin>]
                                    export .smb bodies to STEP AP242, binary STL and report.json
+  fscript build --fs <main.fs> --std <dir> [--name <name>] --out <dir> [--step] [--stl]
+                                   [--report] [--reproducible] [--keep-smb] [--smlib2step <bin>]
+                                   run a FeatureScript build(context) on the kernel and export
+                                   every solid body it makes
   fscript diff <ours.json> <ref.json> [--step <ours.step>] [--smlib2step <bin>]
                                    compare reports within PLAN §5 tolerances (exit 1 on failure)";
 
@@ -398,6 +402,9 @@ where
 fn build(args: &[String]) -> std::io::Result<bool> {
     use fs_export::BrepExporter;
     let mut smb_inputs: Vec<(PathBuf, String)> = Vec::new();
+    let mut fs_main: Option<PathBuf> = None;
+    let mut std_dir: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut tool: Option<PathBuf> = None;
     let mut do_step = false;
@@ -447,6 +454,30 @@ fn build(args: &[String]) -> std::io::Result<bool> {
                 tool = Some(PathBuf::from(v));
                 i = i.saturating_add(2);
             }
+            "--fs" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("build: --fs needs <main.fs>");
+                    return Ok(false);
+                };
+                fs_main = Some(PathBuf::from(v));
+                i = i.saturating_add(2);
+            }
+            "--std" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("build: --std needs <dir>");
+                    return Ok(false);
+                };
+                std_dir = Some(PathBuf::from(v));
+                i = i.saturating_add(2);
+            }
+            "--name" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("build: --name needs a value");
+                    return Ok(false);
+                };
+                name = Some(v.clone());
+                i = i.saturating_add(2);
+            }
             "--step" => {
                 do_step = true;
                 i = i.saturating_add(1);
@@ -474,8 +505,16 @@ fn build(args: &[String]) -> std::io::Result<bool> {
         }
     }
 
-    if smb_inputs.is_empty() {
-        eprintln!("build: at least one --smb <file> is required");
+    if smb_inputs.is_empty() && fs_main.is_none() {
+        eprintln!("build: an input is required: --smb <file>..., or --fs <main.fs> --std <dir>");
+        return Ok(false);
+    }
+    if !smb_inputs.is_empty() && fs_main.is_some() {
+        eprintln!("build: --smb and --fs are exclusive input forms");
+        return Ok(false);
+    }
+    if fs_main.is_some() && std_dir.is_none() {
+        eprintln!("build: --fs needs --std <dir> (a checkout of the Onshape std library)");
         return Ok(false);
     }
     if !do_step && !do_stl && !do_report {
@@ -492,6 +531,29 @@ fn build(args: &[String]) -> std::io::Result<bool> {
         reproducible,
         keep_smb,
     };
+    if let Some(main_fs) = fs_main {
+        let std = std_dir
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("build: --fs needs --std"))?;
+        let name = name.unwrap_or_else(|| {
+            main_fs
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "part".to_string())
+        });
+        return build_fs(
+            &main_fs,
+            std,
+            &name,
+            &out_dir,
+            &opts,
+            tool.as_deref(),
+            do_step,
+            do_stl,
+            do_report,
+        )
+        .map_err(std::io::Error::other);
+    }
     for (path, name) in &smb_inputs {
         let mut brep = smlib::SmBrep::load_smb(path, false, true).map_err(io_other)?;
         if do_step {
@@ -521,6 +583,113 @@ fn build(args: &[String]) -> std::io::Result<bool> {
                 println!("{name}: {}", artifact_name(&artifact));
             }
         }
+    }
+    Ok(true)
+}
+
+/// The end-to-end path (M0.G): a FeatureScript `build(context)` runs on the
+/// kernel against the real standard library, and every solid body it makes is
+/// exported. A failed build aborts its open features and reports the error.
+#[allow(clippy::too_many_arguments, reason = "one call site, explicit flags")]
+fn build_fs(
+    main_fs: &Path,
+    std: &Path,
+    name: &str,
+    out_dir: &Path,
+    opts: &fs_export::ExportOptions,
+    tool: Option<&Path>,
+    do_step: bool,
+    do_stl: bool,
+    do_report: bool,
+) -> Result<bool, String> {
+    use fs_export::BrepExporter;
+    let src = read(main_fs).map_err(|e| e.to_string())?;
+    let mut loader = fs_interp::MemoryLoader::default();
+    loader.modules.insert("main.fs".to_string(), src);
+    loader.fallback = Some(Box::new(fs_interp::DirLoader {
+        root: std.to_path_buf(),
+    }));
+    let mut interp =
+        fs_interp::Interp::new(Box::new(fs_kernel::CadKernel::new()), Box::new(loader));
+    let module = interp.load_module("main.fs").map_err(|e| e.to_string())?;
+    let ctx_value = interp
+        .eval_in(&module, "newContextWithDefaults()")
+        .map_err(|e| e.to_string())?;
+    let build = interp
+        .eval_in(&module, "build")
+        .map_err(|e| e.to_string())?;
+    let result = interp.call(&build, vec![ctx_value.clone()]);
+    let Some(kernel) = interp
+        .kernel
+        .as_any()
+        .downcast_ref::<fs_kernel::CadKernel>()
+    else {
+        return Err("the interpreter does not host the CAD kernel".to_string());
+    };
+    let Some(ctx) = ctx_value.as_native::<fs_kernel::CadContext>() else {
+        return Err("newContextWithDefaults did not return a Context".to_string());
+    };
+    if let Err(error) = result {
+        // M0.G: a failed build rolls its open features back before reporting.
+        kernel.abort_open_features(ctx);
+        return Err(format!("build failed: {error}"));
+    }
+
+    let mut parts: Vec<fs_export::PartReport> = Vec::new();
+    let mut solid_index = 0_usize;
+    for body_id in ctx.body_ids() {
+        let Some(fs_kernel::BodyKind::Solid) = ctx.body_kind(body_id) else {
+            continue;
+        };
+        let part_name = if solid_index == 0 {
+            name.to_string()
+        } else {
+            format!("{name}_{solid_index}")
+        };
+        let Some(cloned) = ctx.with_brep(body_id, |b| b.try_clone()) else {
+            return Err("a body disappeared during export".to_string());
+        };
+        let mut brep = cloned.map_err(|e| e.to_string())?;
+        if do_step {
+            let exporter = fs_export::StepExporter {
+                tool: tool.map(Path::to_path_buf),
+            };
+            for artifact in exporter
+                .export(&mut brep, &part_name, out_dir, opts)
+                .map_err(|e| e.to_string())?
+            {
+                println!("{part_name}: {}", artifact_name(&artifact));
+            }
+        }
+        if do_stl {
+            let exporter = fs_export::StlExporter;
+            for artifact in exporter
+                .export(&mut brep, &part_name, out_dir, opts)
+                .map_err(|e| e.to_string())?
+            {
+                println!("{part_name}: {}", artifact_name(&artifact));
+            }
+        }
+        if do_report {
+            let part = fs_export::PartReport::from_brep(&mut brep, &part_name, 1.0e-6)
+                .map_err(|e| e.to_string())?;
+            parts.push(part);
+        }
+        solid_index = solid_index.saturating_add(1);
+    }
+    if solid_index == 0 {
+        return Err("the build produced no solid body".to_string());
+    }
+    if do_report {
+        let report = fs_export::Report {
+            schema: fs_export::report::REPORT_SCHEMA.to_string(),
+            parts,
+            features: Vec::new(),
+            stubs_used: kernel.stubs_used().into_iter().collect(),
+        };
+        let path = out_dir.join(format!("{name}.report.json"));
+        report.write(&path).map_err(|e| e.to_string())?;
+        println!("{name}: REPORT {}", path.display());
     }
     Ok(true)
 }

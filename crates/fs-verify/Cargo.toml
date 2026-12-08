@@ -15,4 +15,6 @@ serde_json = { workspace = true }
 workspace = true
 
 [dev-dependencies]
+fs-interp = { path = "../fs-interp" }
+fs-kernel = { path = "../fs-kernel" }
 smlib = { path = "../smlib" }

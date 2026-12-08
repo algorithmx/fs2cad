@@ -47,7 +47,9 @@
 #include <TopoDS_Iterator.hxx>
 #include <Geom_Circle.hxx>
 #include <TopoDS_Compound.hxx>
+#include <TopoDS_Face.hxx>
 #include <TopoDS_Shape.hxx>
+#include <TopoDS_Shell.hxx>
 #include <TopoDS_Solid.hxx>
 #include <Interface_Static.hxx>
 #include <IFSelect_ReturnStatus.hxx>
@@ -94,6 +96,65 @@ bool load_smb(const char* path, std::vector<SmBrep*>& out_breps, std::string& er
 
 // ---- STEP writing ---------------------------------------------------------
 
+// Signed volume of a STEP file, in the same units `verify_roundtrip` reports.
+// False when the file cannot be read.
+bool step_signed_volume(const char* step_path, double& volume) {
+    STEPControl_Reader reader;
+    if (!Interface_Static::SetCVal("xstep.cascade.unit", "M")) {
+        return false;
+    }
+    if (reader.ReadFile(step_path) != IFSelect_RetDone) {
+        return false;
+    }
+    if (reader.TransferRoots() < 1) {
+        return false;
+    }
+    const TopoDS_Shape shape = reader.OneShape();
+    if (shape.IsNull()) {
+        return false;
+    }
+    try {
+        GProp_GProps g;
+        BRepGProp::VolumeProperties(shape, g, 1.0e-7);
+        volume = g.Mass();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// `ShapeFix_Shape` makes every face agree with the first one. When that
+// agreement points inward, `VolumeProperties` is the negative of the solid's
+// volume. `TopoDS_Shape::Complement` only flips the root orientation flag,
+// which the STEP writer does not carry into the file: the read-back of a
+// kernel boolean plate was exactly `-volume` (WORKLOG #014). Reversing each
+// face and rebuilding the shell is what the file keeps.
+static TopoDS_Shape reverse_faces(const TopoDS_Shape& shape) {
+    BRep_Builder bb;
+    if (shape.ShapeType() == TopAbs_COMPOUND) {
+        TopoDS_Compound comp;
+        bb.MakeCompound(comp);
+        for (TopoDS_Iterator it(shape); it.More(); it.Next()) {
+            bb.Add(comp, reverse_faces(it.Value()));
+        }
+        return comp;
+    }
+    TopoDS_Shell shell;
+    bb.MakeShell(shell);
+    for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next()) {
+        TopoDS_Face face = TopoDS::Face(ex.Current());
+        face.Reverse();
+        bb.Add(shell, face);
+    }
+    if (shape.ShapeType() == TopAbs_SHELL) {
+        return shell;
+    }
+    TopoDS_Solid solid;
+    bb.MakeSolid(solid);
+    bb.Add(solid, shell);
+    return solid;
+}
+
 bool write_step(const std::vector<SmBrep*>& breps, const std::string& name,
                 const char* out_path, bool reproducible, std::string& err) {
     BRep_Builder bld;
@@ -114,7 +175,8 @@ bool write_step(const std::vector<SmBrep*>& breps, const std::string& name,
             fixer.Perform();
             fixed = fixer.Shape();
             // ShapeFix_Shell orients every face consistently with the first
-            // face; the signed volume tells whether the result is inside-out.
+            // face; a negative signed volume means that agreement points
+            // inward. Reverse the faces themselves so STEP keeps the flip.
             double fixed_vol = 0.0;
             try {
                 GProp_GProps g;
@@ -124,7 +186,7 @@ bool write_step(const std::vector<SmBrep*>& breps, const std::string& name,
                 fixed_vol = 0.0;
             }
             if (fixed_vol < 0.0) {
-                fixed.Complement();
+                fixed = reverse_faces(fixed);
             }
             BRepCheck_Analyzer checker(fixed);
             if (!checker.IsValid()) {
@@ -205,6 +267,43 @@ bool write_step(const std::vector<SmBrep*>& breps, const std::string& name,
             return false;
         }
         out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+    // A kernel boolean plate is written with every face sense inverted: the
+    // read-back volume is exactly the negation of the solid, and reversing
+    // TopoDS faces does not change the senses the STEP writer emits
+    // (WORKLOG #014). Swapping every ADVANCED_FACE sense flips that sign and
+    // leaves area and box alone. Solids that already read back positive are
+    // left untouched, so this cannot invert a body the writer got right.
+    double read_back = 0.0;
+    if (step_signed_volume(out_path, read_back) && read_back < 0.0) {
+        std::ifstream in(out_path, std::ios::binary);
+        if (!in) {
+            err = "cannot reopen STEP file to correct face senses";
+            return false;
+        }
+        std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+        in.close();
+        const std::string key = "ADVANCED_FACE(";
+        for (size_t pos = text.find(key); pos != std::string::npos; pos = text.find(key, pos)) {
+            const size_t end = text.find(");", pos);
+            if (end == std::string::npos || end < 3) {
+                break;
+            }
+            const std::string flag = text.substr(end - 3, 3);
+            if (flag == ".T.") {
+                text.replace(end - 3, 3, ".F.");
+            } else if (flag == ".F.") {
+                text.replace(end - 3, 3, ".T.");
+            }
+            pos = end + 2;
+        }
+        std::ofstream rewritten(out_path, std::ios::binary | std::ios::trunc);
+        if (!rewritten) {
+            err = "cannot rewrite STEP file with corrected face senses";
+            return false;
+        }
+        rewritten.write(text.data(), static_cast<std::streamsize>(text.size()));
     }
     return true;
 }
