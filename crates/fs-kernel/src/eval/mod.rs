@@ -1,0 +1,489 @@
+//! The evaluators of the `M0` slice, and the three builtins that run a query.
+//!
+//! What a query resolves to comes from the query engine ([`Resolver`]), and
+//! from there from [`CadContext::topology`]: every entity is one
+//! FeatureScript can see, never a seam or a pole SMLib holds.
+//!
+//! * `evaluateQuery` answers in transient queries, which is what the
+//!   standard library passes on to other builtins.
+//! * `evBox`, `evVolume`, `evArea` and `evVertexPoint` measure the entities
+//!   of a query.
+//! * `evPlane` answers for a construction plane and for the region of a
+//!   sketch. The planar face of a solid is an `Unimplemented` error: the shim
+//!   reports a face's orientation the wrong way round, so which way such a
+//!   face points is not known here.
+//!
+//! An evaluator that finds nothing to evaluate throws an error `try` can
+//! catch, as Onshape's do: the standard library's own `try silent` around
+//! them depends on it. A case that is not built is never thrown: it is an
+//! `Unimplemented` error, which `try` cannot swallow.
+
+use fs_interp::kernel::{BuiltinResult, Host};
+use fs_interp::value::{map_insert, Map, Value};
+use fs_interp::Error;
+use smlib::BBox3;
+
+use crate::context::{enclosing, BodyKind, CadContext, EntityRef, PlaneFrame};
+use crate::naming::{EntityKind, TransientId};
+use crate::num::{to_f64, widen};
+use crate::query::{transient_query, volume};
+use crate::{context_arg, CadKernel};
+
+/// The evaluator and query builtins this module answers. `None` for any other
+/// name.
+pub(crate) fn builtin(
+    kernel: &CadKernel,
+    name: &str,
+    args: &[Value],
+    host: &mut dyn Host,
+) -> Option<BuiltinResult> {
+    match name {
+        "@evaluateQuery" => Some(evaluate_query(kernel, args, host)),
+        "@evaluateQueryCount" => Some(evaluate_query_count(kernel, args)),
+        "@isQueryEmpty" => Some(is_query_empty(kernel, args)),
+        "@evBox" => Some(box_3d(kernel, args, host)),
+        "@evVolume" => Some(volume_of(kernel, args, host)),
+        "@evArea" => Some(area_of(kernel, args, host)),
+        "@evVertexPoint" => Some(vertex_point(kernel, args, host)),
+        "@evPlane" => Some(plane_of(kernel, args, host)),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading the arguments
+// ---------------------------------------------------------------------------
+
+/// What an evaluator takes: the context, and its one argument, a map.
+fn arguments(args: &[Value]) -> Result<(&CadContext, &Value), BuiltinResult> {
+    let Some(context) = context_arg(args) else {
+        return Err(BuiltinResult::Error("expects a Context".into()));
+    };
+    let Some(arg) = args.get(1).filter(|value| value.as_map().is_some()) else {
+        return Err(BuiltinResult::Error("expects an argument, a map".into()));
+    };
+    Ok((context, arg))
+}
+
+/// The entities the `Query` under `key` of `arg` resolves to.
+fn entities(
+    kernel: &CadKernel,
+    context: &CadContext,
+    arg: &Value,
+    key: &str,
+) -> Result<Vec<EntityRef>, BuiltinResult> {
+    let Some(query) = arg.get(&Value::from(key)) else {
+        return Err(BuiltinResult::Error(format!("`{key}` must be a Query")));
+    };
+    kernel
+        .with_resolver(context, |resolver| resolver.resolve(&query))
+        .map_err(BuiltinResult::Fail)
+}
+
+/// A catchable error, shaped as the standard library's `regenError` is:
+/// `{ "message" : … }`.
+fn thrown(message: impl Into<String>) -> BuiltinResult {
+    let mut error = Map::new();
+    map_insert(
+        &mut error,
+        Value::from("message"),
+        Value::from(message.into()),
+    );
+    BuiltinResult::Throw(Value::map(error))
+}
+
+/// A value with the type the standard library gives it, where it has that
+/// type: `2 * meter` is a `ValueWithUnits`. Without the standard library
+/// the value goes as it is.
+fn typed(host: &mut dyn Host, value: Value, type_name: &str) -> Value {
+    host.cast(value.clone(), type_name).unwrap_or(value)
+}
+
+/// A unitless vector, typed a `Vector`.
+fn vector(host: &mut dyn Host, components: [f64; 3]) -> Value {
+    typed(
+        host,
+        Value::array(components.into_iter().map(Value::from).collect()),
+        "Vector",
+    )
+}
+
+/// A vector of lengths, typed a `Vector`.
+fn length_vector_of(host: &mut dyn Host, points: [f64; 3]) -> Value {
+    let points: Vec<Value> = points
+        .into_iter()
+        .map(|point| quantity(host, point, 1))
+        .collect();
+    typed(host, Value::array(points), "Vector")
+}
+
+/// A quantity of metres to a `power`: 1 a length, 2 an area, 3 a volume.
+/// Typed as the standard library types one, a `ValueWithUnits` of a
+/// `UnitSpec`, which is what `2 * meter` comes to and what its functions
+/// ask for.
+fn quantity(host: &mut dyn Host, value: f64, power: u32) -> Value {
+    let mut unit = Map::new();
+    map_insert(
+        &mut unit,
+        Value::from("meter"),
+        Value::from(f64::from(power)),
+    );
+    let mut map = Map::new();
+    map_insert(
+        &mut map,
+        Value::from("unit"),
+        typed(host, Value::map(unit), "UnitSpec"),
+    );
+    map_insert(&mut map, Value::from("value"), Value::from(value));
+    typed(host, Value::map(map), "ValueWithUnits")
+}
+
+/// What an evaluator found for the entity it was asked about.
+enum Found<T> {
+    There(T),
+    /// Nothing there to evaluate.
+    Nothing,
+}
+
+// ---------------------------------------------------------------------------
+// Running a query
+// ---------------------------------------------------------------------------
+
+/// The transient id of an entity: the one its creation record was given.
+fn transient_id(context: &CadContext, entity: EntityRef) -> String {
+    match entity.tag() {
+        None => TransientId::of_body(entity.body()).as_str().to_string(),
+        Some((kind, tag)) => context
+            .creation(tag)
+            .map(|record| record.transient.as_str().to_string())
+            .unwrap_or_else(|| TransientId::of_entity(kind, tag).as_str().to_string()),
+    }
+}
+
+/// `@evaluateQuery(context, { "query" : Query })`: the entities, each as the
+/// transient query that names it, typed a `Query` as Onshape's are: the
+/// standard library passes them on to functions that ask for one.
+fn evaluate_query(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    let entities = match entities(kernel, context, arg, "query") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let transient = host
+        .enum_member("QueryType", "TRANSIENT")
+        .unwrap_or_else(|_| Value::from("TRANSIENT"));
+    BuiltinResult::Value(Value::array(
+        entities
+            .iter()
+            .map(|entity| {
+                typed(
+                    host,
+                    transient_query(&transient_id(context, *entity), transient.clone()),
+                    "Query",
+                )
+            })
+            .collect(),
+    ))
+}
+
+/// `@evaluateQueryCount(context, { "query" : Query })`.
+fn evaluate_query_count(kernel: &CadKernel, args: &[Value]) -> BuiltinResult {
+    match arguments(args) {
+        Ok((context, arg)) => match entities(kernel, context, arg, "query") {
+            Ok(entities) => BuiltinResult::Value(Value::from(to_f64(entities.len()))),
+            Err(result) => result,
+        },
+        Err(result) => result,
+    }
+}
+
+/// `@isQueryEmpty(context, { "query" : Query })`.
+fn is_query_empty(kernel: &CadKernel, args: &[Value]) -> BuiltinResult {
+    match arguments(args) {
+        Ok((context, arg)) => match entities(kernel, context, arg, "query") {
+            Ok(entities) => BuiltinResult::Value(Value::Bool(entities.is_empty())),
+            Err(result) => result,
+        },
+        Err(result) => result,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measuring
+// ---------------------------------------------------------------------------
+
+/// Where a vertex is. `None` for anything that is no vertex: a point body
+/// asked for as a body is its one vertex.
+fn vertex_position(context: &CadContext, entity: EntityRef) -> Option<[f64; 3]> {
+    let body = entity.body();
+    // A point body is its one vertex, whichever of the two is asked for. It
+    // has no raw entity to look the point up by.
+    if let Some(point) = context.point_position(body) {
+        return matches!(entity.tag(), None | Some((EntityKind::Vertex, _))).then_some(point);
+    }
+    match entity.tag() {
+        Some((EntityKind::Vertex, tag)) => {
+            let view = context.topology(body)?;
+            let vertex = view.entity(EntityKind::Vertex, tag)?;
+            let raw = vertex.raw.first()?;
+            view.snapshot()
+                .vertices
+                .get(widen(raw.index))
+                .map(|info| info.point)
+        }
+        None | Some(_) => None,
+    }
+}
+
+/// The `Unimplemented` error for a case that is not built.
+fn not_built(what: impl Into<String>) -> BuiltinResult {
+    BuiltinResult::Fail(Error::unimplemented(what))
+}
+
+/// The box around an entity. A face's is the loose one SMLib gives for it,
+/// whether a tight one was asked for or not.
+fn bounds_of(
+    context: &CadContext,
+    entity: EntityRef,
+    tight: bool,
+) -> Result<Found<BBox3>, BuiltinResult> {
+    let body = entity.body();
+    match entity.tag() {
+        None => Ok(context
+            .bounding_box_with(body, tight)
+            .map_or(Found::Nothing, Found::There)),
+        Some((EntityKind::Vertex, _)) => Ok(vertex_position(context, entity)
+            .map(|point| {
+                Found::There(BBox3 {
+                    min: point,
+                    max: point,
+                })
+            })
+            .unwrap_or(Found::Nothing)),
+        Some((EntityKind::Face, tag)) => Ok(context
+            .face_measures(body)
+            .and_then(|measures| measures.faces.get(&tag).copied())
+            .map(|(_, bbox)| Found::There(bbox))
+            .unwrap_or(Found::Nothing)),
+        // SMLib's shim gives no box for an edge alone.
+        Some((EntityKind::Edge, _)) => Err(not_built(
+            "evBox of an edge: the shim gives no box for an edge alone",
+        )),
+    }
+}
+
+/// `@evBox(context, { "topology" : Query, "tight" : boolean })`: the box
+/// around the entities, as `{ "minCorner", "maxCorner" }` of lengths. The box
+/// of nothing is the empty one: corners at infinity.
+fn box_3d(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    if arg
+        .get(&Value::from("cSys"))
+        .is_some_and(|value| !value.is_undefined())
+    {
+        return not_built("evBox with `cSys`, a coordinate system of its own");
+    }
+    let tight = arg
+        .get(&Value::from("tight"))
+        .and_then(|value| value.as_bool())
+        .unwrap_or(true);
+    let entities = match entities(kernel, context, arg, "topology") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let mut bounds: Option<BBox3> = None;
+    for entity in entities {
+        match bounds_of(context, entity, tight) {
+            Ok(Found::There(found)) => {
+                bounds = Some(match bounds {
+                    None => found,
+                    Some(so_far) => enclosing(so_far, found),
+                });
+            }
+            Ok(Found::Nothing) => {}
+            Err(result) => return result,
+        }
+    }
+    let bounds = bounds.unwrap_or(BBox3 {
+        min: [f64::INFINITY; 3],
+        max: [f64::NEG_INFINITY; 3],
+    });
+    let mut box_ = Map::new();
+    map_insert(
+        &mut box_,
+        Value::from("minCorner"),
+        length_vector_of(host, bounds.min),
+    );
+    map_insert(
+        &mut box_,
+        Value::from("maxCorner"),
+        length_vector_of(host, bounds.max),
+    );
+    BuiltinResult::Value(typed(host, Value::map(box_), "Box3d"))
+}
+
+/// `@evVolume(context, { "bodies" : Query })`: the volume of the solid
+/// bodies among the entities, in cubic metres. Anything else counts as
+/// nothing.
+fn volume_of(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    let entities = match entities(kernel, context, arg, "bodies") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let mut total = 0.0;
+    for entity in entities {
+        let body = entity.body();
+        // A face of a body is no body: it has no volume of its own.
+        if entity.tag().is_some() {
+            continue;
+        }
+        if context.body_kind(body) == Some(BodyKind::Solid) {
+            match volume(context, body) {
+                Some(found) => total += found,
+                None => {
+                    return BuiltinResult::Error(format!(
+                        "SMLib could not find the volume of {body}"
+                    ));
+                }
+            }
+        }
+    }
+    BuiltinResult::Value(quantity(host, total, 3))
+}
+
+/// `@evArea(context, { "faces" : Query })`: the area of the faces among the
+/// entities, in square metres.
+fn area_of(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    let entities = match entities(kernel, context, arg, "faces") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let mut total = 0.0;
+    for entity in entities {
+        if let Some((EntityKind::Face, tag)) = entity.tag() {
+            match context
+                .face_measures(entity.body())
+                .and_then(|measures| measures.faces.get(&tag).copied())
+            {
+                Some((area, _)) => total += area,
+                None => {
+                    return BuiltinResult::Error(format!(
+                        "SMLib could not find the area of face {tag} of {}",
+                        entity.body()
+                    ));
+                }
+            }
+        }
+    }
+    BuiltinResult::Value(quantity(host, total, 2))
+}
+
+/// `@evVertexPoint(context, { "vertex" : Query })`: where the first vertex
+/// of the query is.
+fn vertex_point(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    let entities = match entities(kernel, context, arg, "vertex") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let point = entities
+        .first()
+        .and_then(|entity| vertex_position(context, *entity));
+    match point {
+        Some(point) => BuiltinResult::Value(length_vector_of(host, point)),
+        None => thrown("evVertexPoint: the query resolves to no vertex"),
+    }
+}
+
+/// Whether a face of a body is planar.
+fn face_is_planar(context: &CadContext, entity: EntityRef) -> Option<bool> {
+    let body = entity.body();
+    match entity.tag() {
+        Some((EntityKind::Face, tag)) => {
+            let view = context.topology(body)?;
+            let face = view.entity(EntityKind::Face, tag)?;
+            let raw = face.raw.first()?;
+            Some(
+                view.snapshot()
+                    .faces
+                    .get(widen(raw.index))
+                    .is_some_and(|info| info.is_planar),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// `@evPlane(context, { "face" : Query })`: the plane of the first entity of
+/// the query.
+fn plane_of(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    let entities = match entities(kernel, context, arg, "face") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let Some(entity) = entities.first().copied() else {
+        return thrown("evPlane: the query resolves to nothing");
+    };
+    let body = entity.body();
+    // A construction plane, and the region of a sketch: the plane each was
+    // made on, which is the one to sketch or extrude on.
+    let frame = context
+        .plane(body)
+        .or_else(|| context.body_sketch(body).map(|sketch| sketch.plane));
+    let frame = match frame {
+        Some(frame) => frame,
+        None if face_is_planar(context, entity).unwrap_or(false) => {
+            return not_built(
+                "evPlane of a planar face of a solid: the shim reports a face's orientation \
+                the wrong way round, so which way the face points is not known here",
+            );
+        }
+        None => {
+            return thrown(format!(
+                "evPlane: {} is not a planar face or a construction plane",
+                transient_id(context, entity)
+            ));
+        }
+    };
+    let plane = plane_value(host, frame);
+    BuiltinResult::Value(typed(host, plane, "Plane"))
+}
+
+/// A plane as the standard library has it: `{ "origin", "normal", "x" }`, its
+/// vectors typed `Vector` as Onshape's are.
+fn plane_value(host: &mut dyn Host, frame: PlaneFrame) -> Value {
+    let mut plane = Map::new();
+    map_insert(
+        &mut plane,
+        Value::from("origin"),
+        length_vector_of(host, frame.origin),
+    );
+    map_insert(
+        &mut plane,
+        Value::from("normal"),
+        vector(host, frame.normal),
+    );
+    map_insert(&mut plane, Value::from("x"), vector(host, frame.x_axis));
+    Value::map(plane)
+}

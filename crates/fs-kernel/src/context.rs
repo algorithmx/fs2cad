@@ -27,12 +27,13 @@
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use fs_interp::value::{Map, NativeValue, Value};
-use smlib::{BBox3, MassProperties, SmBrep, SmError, SmStatus, TopoSnapshot};
+use smlib::{BBox3, CurveInput, MassProperties, SmBrep, SmError, SmStatus, TopoSnapshot};
 
 use crate::naming::{
     id_path, is_within, CreationIndex, CreationRecord, CreationUndo, EntityKind, EntityTag, Id,
@@ -78,6 +79,16 @@ pub struct PlaneFrame {
     pub x_axis: [f64; 3],
 }
 
+impl PlaneFrame {
+    /// The plane's y axis. The frame is right-handed: x, y, and then the
+    /// normal, with y along their cross product.
+    pub fn y_axis(self) -> [f64; 3] {
+        let [x, y, z] = self.normal;
+        let [u, v, w] = self.x_axis;
+        [y * w - z * v, z * u - x * w, x * v - y * u]
+    }
+}
+
 /// A body an operation made, ready to go into the context.
 pub enum NewBody {
     Brep(SmBrep),
@@ -96,8 +107,25 @@ pub enum Boolean {
     Intersection,
 }
 
-/// What a transient id names.
+/// What an operation's acceptance check says about a boolean's result:
+/// `Ok(())` takes it, `Err(Refuse)` has both bodies put back as they were.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptOutcome {
+    Refuse,
+}
+
+/// How a boolean ended: SMLib or the machinery failed, or the acceptance
+/// check turned the result down. Either way, when `boolean_with` returns it,
+/// both bodies are back as they were.
+#[derive(Debug)]
+pub enum BooleanError {
+    Sm(SmError),
+    Refused,
+}
+
+/// What a transient id names: a body, or one entity of a body as
+/// FeatureScript sees it (through [`LogicalTopologyView`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntityRef {
     Body(BodyId),
     Entity {
@@ -105,6 +133,117 @@ pub enum EntityRef {
         kind: EntityKind,
         tag: EntityTag,
     },
+}
+
+impl EntityRef {
+    /// The body the entity is part of: itself for a body.
+    pub fn body(self) -> BodyId {
+        match self {
+            EntityRef::Body(body) => body,
+            EntityRef::Entity { body, .. } => body,
+        }
+    }
+
+    /// The entity's `tag`, for an entity; `None` for a body.
+    pub fn tag(self) -> Option<(EntityKind, EntityTag)> {
+        match self {
+            EntityRef::Body(_) => None,
+            EntityRef::Entity { kind, tag, .. } => Some((kind, tag)),
+        }
+    }
+
+    /// How many dimensions the entity fills: what `qLargest` and `qSmallest`
+    /// compare by, and what "the highest dimension" means there. A sheet body
+    /// counts as an area and a wire body as a length.
+    pub fn dimension(self, kind: Option<BodyKind>) -> u8 {
+        match self {
+            EntityRef::Body(_) => match kind {
+                Some(BodyKind::Solid) => 3,
+                Some(BodyKind::Sheet) => 2,
+                Some(BodyKind::Wire) => 1,
+                _ => 0,
+            },
+            EntityRef::Entity { kind, .. } => match kind {
+                EntityKind::Vertex => 0,
+                EntityKind::Edge => 1,
+                EntityKind::Face => 2,
+            },
+        }
+    }
+
+    /// Where the entity comes in a query's result: by body, and in a body its
+    /// vertices, then its edges, then its faces, each in the order they were
+    /// created (by tag), and the body itself last.
+    fn rank(self) -> (u64, u8, u64) {
+        match self {
+            EntityRef::Body(body) => (body.get(), 3, 0),
+            EntityRef::Entity { body, kind, tag } => (
+                body.get(),
+                match kind {
+                    EntityKind::Vertex => 0,
+                    EntityKind::Edge => 1,
+                    EntityKind::Face => 2,
+                },
+                tag.get(),
+            ),
+        }
+    }
+}
+
+impl Ord for EntityRef {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.rank().cmp(&other.rank())
+    }
+}
+
+impl PartialOrd for EntityRef {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A body a sketch made when it was solved.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SketchOrigin {
+    /// The sketch's own id, as `@newSketch` was given it.
+    pub id: Id,
+    /// The plane the sketch was drawn on.
+    pub plane: PlaneFrame,
+}
+
+/// A region a sketch enclosed: the curves that bound it, in world space and
+/// as [`smlib`] takes them. The first loop is the outside boundary, going
+/// counterclockwise seen from the face's normal; the others are holes.
+///
+/// [`smlib`]: smlib
+#[derive(Debug, Clone, PartialEq)]
+pub struct Region {
+    pub loops: Vec<Vec<CurveInput>>,
+    /// How many other regions enclose this one: 0 for one on the outside.
+    /// `qSketchRegion(id, true)` leaves out the others.
+    pub depth: usize,
+}
+
+/// What a body is besides its geometry.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BodyOptions {
+    /// The plane a construction plane was made from.
+    pub plane: Option<PlaneFrame>,
+    /// A construction body (`ConstructionObject.YES`): there to build on,
+    /// not part of the model.
+    pub construction: bool,
+    /// Set for the bodies a sketch's solve made (`SketchObject.YES`).
+    pub sketch: Option<SketchOrigin>,
+    /// The boundary of a sketch region, for `opExtrude`.
+    pub region: Option<Rc<Region>>,
+}
+
+/// What SMLib measures for each face of a body, by the face's tag. SMLib
+/// computes a face's area to a relative accuracy of `1e-6`, and its bounding
+/// box loosely (a margin of `2e-5` m).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FaceMeasures {
+    pub faces: BTreeMap<EntityTag, (f64, BBox3)>,
 }
 
 /// How serious a feature status is.
@@ -244,6 +383,30 @@ struct BodyMeta {
     kind: BodyKind,
     /// The plane a construction plane was made from.
     plane: Option<PlaneFrame>,
+    construction: bool,
+    sketch: Option<SketchOrigin>,
+    region: Option<Rc<Region>>,
+}
+
+impl BodyMeta {
+    fn new(
+        id: BodyId,
+        created_by: Id,
+        created_at: u64,
+        kind: BodyKind,
+        options: &BodyOptions,
+    ) -> Self {
+        BodyMeta {
+            id,
+            created_by,
+            created_at,
+            kind,
+            plane: options.plane,
+            construction: options.construction,
+            sketch: options.sketch.clone(),
+            region: options.region.clone(),
+        }
+    }
 }
 
 enum BodyGeometry {
@@ -303,15 +466,10 @@ impl BodySnapshot {
     /// Put the body back as this copy has it, as one changed just now.
     fn restore(self, state: &mut ContextState, id: BodyId) {
         state.clock = state.clock.saturating_add(1);
-        state.bodies.insert(
-            id,
-            BodyRecord {
-                meta: self.meta,
-                generation: state.clock,
-                geometry: self.geometry,
-                topology: None,
-            },
-        );
+        let BodySnapshot { meta, geometry, .. } = self;
+        state
+            .bodies
+            .insert(id, BodyRecord::fresh(meta, state.clock, geometry));
     }
 }
 
@@ -323,6 +481,22 @@ struct BodyRecord {
     geometry: BodyGeometry,
     /// Built on demand, for `generation`.
     topology: Option<Rc<LogicalTopologyView>>,
+    /// What SMLib measures per face, built on demand for `generation`.
+    measures: Option<Rc<FaceMeasures>>,
+}
+
+impl BodyRecord {
+    /// A record with nothing cached for the body: it has just changed, or
+    /// was just made or put back.
+    fn fresh(meta: BodyMeta, generation: u64, geometry: BodyGeometry) -> Self {
+        BodyRecord {
+            meta,
+            generation,
+            geometry,
+            topology: None,
+            measures: None,
+        }
+    }
 }
 
 struct ContextState {
@@ -348,6 +522,10 @@ pub struct CadContext {
     /// hold it back further.
     base_version: Cell<f64>,
     state: RefCell<ContextState>,
+    /// A handle back to the `Rc` the context sits behind once
+    /// [`CadContext::into_value`] has wrapped it, for a value that has to
+    /// reach the context later, as a `Sketch` does.
+    self_ref: RefCell<Weak<CadContext>>,
 }
 
 impl NativeValue for CadContext {
@@ -414,7 +592,24 @@ impl CadContext {
                 started: Vec::new(),
                 features: BTreeMap::new(),
             }),
+            self_ref: RefCell::new(Weak::new()),
         }
+    }
+
+    /// The context as a FeatureScript value. `@newContext` returns this; a
+    /// value that has to reach the context later, as a `Sketch` does, gets
+    /// its handle through [`CadContext::share`].
+    pub fn into_value(self) -> Value {
+        let context = Rc::new(self);
+        *context.self_ref.borrow_mut() = Rc::downgrade(&context);
+        Value::Native(context)
+    }
+
+    /// A handle that keeps the context alive, for a value that has to reach
+    /// it later. `None` unless the context sits behind an `Rc`, as one made
+    /// by [`CadContext::into_value`] does.
+    pub(crate) fn share(&self) -> Option<Rc<CadContext>> {
+        self.self_ref.borrow().upgrade()
     }
 
     pub fn id(&self) -> u64 {
@@ -497,10 +692,48 @@ impl CadContext {
         self.state.borrow().bodies.get(&id)?.meta.plane
     }
 
+    /// Whether the body is construction geometry (`ConstructionObject`):
+    /// `false` for a model body.
+    pub fn body_is_construction(&self, id: BodyId) -> Option<bool> {
+        self.state
+            .borrow()
+            .bodies
+            .get(&id)
+            .map(|body| body.meta.construction)
+    }
+
+    /// The sketch whose solve put the body into the context (`SketchObject`).
+    pub fn body_sketch(&self, id: BodyId) -> Option<SketchOrigin> {
+        self.state.borrow().bodies.get(&id)?.meta.sketch.clone()
+    }
+
+    /// The boundary of a sketch region body, for `opExtrude`.
+    pub fn region(&self, id: BodyId) -> Option<Rc<Region>> {
+        self.state.borrow().bodies.get(&id)?.meta.region.clone()
+    }
+
+    /// Whether the context holds `entity` now, as FeatureScript sees it. A
+    /// transient id can outlive its entity: SMLib deletes entities without
+    /// telling anyone.
+    pub fn exists(&self, entity: EntityRef) -> bool {
+        match entity.tag() {
+            None => self.body_kind(entity.body()).is_some(),
+            Some((kind, tag)) => self
+                .topology(entity.body())
+                .is_some_and(|view| view.entity(kind, tag).is_some()),
+        }
+    }
+
     /// The body's topology as FeatureScript sees it, built once per change to
     /// the body.
     pub fn topology(&self, id: BodyId) -> Option<Rc<LogicalTopologyView>> {
         topology_of(&mut self.state.borrow_mut(), id)
+    }
+
+    /// What SMLib measures for each face of a body, by tag, built once per
+    /// change to the body. `None` for a point body or an unknown id.
+    pub fn face_measures(&self, id: BodyId) -> Option<Rc<FaceMeasures>> {
+        measures_of(&mut self.state.borrow_mut(), id)
     }
 
     /// Look at a body's `SmBrep`. `None` for a point body or an unknown id.
@@ -524,13 +757,19 @@ impl CadContext {
 
     /// The body's tight bounding box. A point's is the point itself.
     pub fn bounding_box(&self, id: BodyId) -> Option<BBox3> {
+        self.bounding_box_with(id, true)
+    }
+
+    /// The body's bounding box. The tight one is at the extents of the body;
+    /// the loose one (`tight` false) is at least as big and faster to find.
+    pub fn bounding_box_with(&self, id: BodyId, tight: bool) -> Option<BBox3> {
         if let Some(position) = self.point_position(id) {
             return Some(BBox3 {
                 min: position,
                 max: position,
             });
         }
-        self.with_brep(id, |brep| brep.bbox(true))
+        self.with_brep(id, |brep| brep.bbox(tight))
             .and_then(Result::ok)
     }
 
@@ -746,6 +985,23 @@ impl CadContext {
         plane: Option<PlaneFrame>,
         body: NewBody,
     ) -> Result<BodyId, SmError> {
+        self.add_body_with(
+            created_by,
+            BodyOptions {
+                plane,
+                ..BodyOptions::default()
+            },
+            body,
+        )
+    }
+
+    /// [`CadContext::add_body`], saying what the body is besides its geometry.
+    pub fn add_body_with(
+        &self,
+        created_by: Id,
+        options: BodyOptions,
+        body: NewBody,
+    ) -> Result<BodyId, SmError> {
         let mut state = self.state.borrow_mut();
         state.clock = state.clock.saturating_add(1);
         let created_at = state.clock;
@@ -810,18 +1066,11 @@ impl CadContext {
         };
         state.bodies.insert(
             id,
-            BodyRecord {
-                meta: BodyMeta {
-                    id,
-                    created_by,
-                    created_at,
-                    kind,
-                    plane,
-                },
-                generation: created_at,
+            BodyRecord::fresh(
+                BodyMeta::new(id, created_by, created_at, kind, &options),
+                created_at,
                 geometry,
-                topology: None,
-            },
+            ),
         );
         Ok(id)
     }
@@ -867,48 +1116,131 @@ impl CadContext {
         op: Boolean,
         by: &Id,
     ) -> Result<(), SmError> {
+        match self.boolean_with(target, tool, op, by, false, |_| Ok(())) {
+            Ok(()) => Ok(()),
+            Err(BooleanError::Sm(error)) => Err(error),
+            // Nothing asked to refuse the result, so nothing refuses it.
+            Err(BooleanError::Refused) => Err(invalid(
+                "a boolean whose result nothing was to refuse was refused",
+            )),
+        }
+    }
+
+    /// [`CadContext::boolean`], with two ways for an operation to say what it
+    /// wants of the outcome.
+    ///
+    /// With `keep_tool`, the tool stays in the context and SMLib works on a
+    /// copy of it (`opBoolean`'s `keepTools`). `accept` sees the topology
+    /// SMLib made before anything is named; `Err(Refuse)` rejects the
+    /// result, which then counts as a refusal, told apart from a failure of
+    /// SMLib or of the machinery.
+    pub fn boolean_with(
+        &self,
+        target: BodyId,
+        tool: BodyId,
+        op: Boolean,
+        by: &Id,
+        keep_tool: bool,
+        accept: impl FnOnce(&TopoSnapshot) -> Result<(), AcceptOutcome>,
+    ) -> Result<(), BooleanError> {
         if target == tool {
-            return Err(invalid("a boolean needs two different bodies"));
+            return Err(BooleanError::Sm(invalid(
+                "a boolean needs two different bodies",
+            )));
         }
         let mut state = self.state.borrow_mut();
         for id in [target, tool] {
             brep_of(&mut state, id).map_err(|_| {
-                invalid(format!(
+                BooleanError::Sm(invalid(format!(
                     "{id} is not a body SMLib can work on: a boolean needs two bodies with geometry"
-                ))
+                )))
             })?;
         }
-        snapshot_for_change(&mut state, target)?;
-        snapshot_for_change(&mut state, tool)?;
+        snapshot_for_change(&mut state, target).map_err(BooleanError::Sm)?;
+        if !keep_tool {
+            snapshot_for_change(&mut state, tool).map_err(BooleanError::Sm)?;
+        }
         // What each body is now. SMLib does not undo, and the `smlib`
         // wrapper drops the tool whether the call failed or not, so on any
-        // failure both bodies go back to these.
-        let before = [rescue_copy(&state, target)?, rescue_copy(&state, tool)?];
-        // Both bodies leave the store while SMLib works on them.
-        let mut worked = TakenBody::take(&mut state, target)?;
-        let cutter = TakenBody::take(&mut state, tool)?;
+        // failure the bodies go back to these.
+        let before_target = rescue_copy(&state, target).map_err(BooleanError::Sm)?;
+        let before_tool = (!keep_tool)
+            .then(|| rescue_copy(&state, tool))
+            .transpose()
+            .map_err(BooleanError::Sm)?;
+        // The tool's copy is made before anything leaves the store, so that
+        // a body is never lost to a failure in between. Then both bodies
+        // leave the store while SMLib works on them; a kept tool does not.
+        let cutter = keep_tool
+            .then(|| brep_copy(&state, tool))
+            .transpose()
+            .map_err(BooleanError::Sm)?;
+        let mut worked = TakenBody::take(&mut state, target).map_err(BooleanError::Sm)?;
+        let cutter = match cutter {
+            Some(copy) => copy,
+            None => {
+                TakenBody::take(&mut state, tool)
+                    .map_err(BooleanError::Sm)?
+                    .brep
+            }
+        };
         let result = match op {
-            Boolean::Union => worked.brep.boolean_union(cutter.brep),
-            Boolean::Difference => worked.brep.boolean_difference(cutter.brep),
-            Boolean::Intersection => worked.brep.boolean_intersection(cutter.brep),
+            Boolean::Union => worked.brep.boolean_union(cutter),
+            Boolean::Difference => worked.brep.boolean_difference(cutter),
+            Boolean::Intersection => worked.brep.boolean_intersection(cutter),
         };
         state.clock = state.clock.saturating_add(1);
         let touched = state.clock;
-        let named = result.and_then(|()| {
+        let named = result.map_err(BooleanError::Sm).and_then(|()| {
             // SMLib is content to cut a body away entirely, or to find that
             // the bodies share nothing. What is left is no body to keep.
-            if worked.brep.inspect(false)?.faces.is_empty() {
-                return Err(invalid("the boolean operation left nothing of the body"));
+            let snapshot = worked.brep.inspect(false).map_err(BooleanError::Sm)?;
+            if snapshot.faces.is_empty() {
+                return Err(BooleanError::Sm(invalid(
+                    "the boolean operation left nothing of the body",
+                )));
             }
+            accept(&snapshot).map_err(|_| BooleanError::Refused)?;
             worked.store(&mut state, target, touched);
-            after_change(&mut state, target, by)
+            after_change(&mut state, target, by).map_err(BooleanError::Sm)
         });
-        let [before_target, before_tool] = before;
-        named.inspect_err(|_| {
-            for (id, snapshot) in [(target, before_target), (tool, before_tool)] {
-                snapshot.restore(&mut state, id);
+        if let Err(error) = named {
+            before_target.restore(&mut state, target);
+            if let Some(before_tool) = before_tool {
+                before_tool.restore(&mut state, tool);
             }
-        })
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Move or reshape a body by the 4×4 `matrix` (row-major, `p' = M p`, as
+    /// [`smlib::SmBrep::transform_4x4`] takes it): the geometry SMLib holds,
+    /// and what the context keeps besides it. A point body, which is the
+    /// context's own, only moves its position; a construction plane's frame
+    /// and a sketch region's boundary move with the body, so that a plane is
+    /// still found and a region still extruded afterwards.
+    ///
+    /// Where this fails, the body is put back as it was.
+    pub fn transform_body(&self, id: BodyId, by: &Id, matrix: &[f64; 16]) -> Result<(), SmError> {
+        let mut state = self.state.borrow_mut();
+        if !state.bodies.contains_key(&id) {
+            return Err(invalid(format!("{id} is not in the context")));
+        }
+        snapshot_for_change(&mut state, id)?;
+        let before = rescue_copy(&state, id)?;
+        let moved = match brep_of(&mut state, id) {
+            Ok(brep) => brep
+                .transform_4x4(matrix)
+                .and_then(|()| after_change(&mut state, id, by)),
+            // A point body: nothing for SMLib to move.
+            Err(_) => after_change(&mut state, id, by),
+        };
+        if let Err(error) = moved.and_then(|()| transform_meta(&mut state, id, matrix)) {
+            before.restore(&mut state, id);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Remove a body. `false` when there is none, or when a copy an open
@@ -967,13 +1299,40 @@ impl TakenBody {
     fn store(self, state: &mut ContextState, id: BodyId, generation: u64) {
         state.bodies.insert(
             id,
-            BodyRecord {
-                meta: self.meta,
-                generation,
-                geometry: BodyGeometry::Brep(self.brep),
-                topology: None,
-            },
+            BodyRecord::fresh(self.meta, generation, BodyGeometry::Brep(self.brep)),
         );
+    }
+}
+
+/// The box around two boxes.
+pub(crate) fn enclosing(a: BBox3, b: BBox3) -> BBox3 {
+    BBox3 {
+        min: [
+            a.min[0].min(b.min[0]),
+            a.min[1].min(b.min[1]),
+            a.min[2].min(b.min[2]),
+        ],
+        max: [
+            a.max[0].max(b.max[0]),
+            a.max[1].max(b.max[1]),
+            a.max[2].max(b.max[2]),
+        ],
+    }
+}
+
+/// A copy of a body's brep, to hand SMLib a tool the context is to keep. The
+/// copy keeps the body's tags, which SMLib copies along; it never enters the
+/// context, so they name nothing.
+fn brep_copy(state: &ContextState, id: BodyId) -> Result<SmBrep, SmError> {
+    let body = state
+        .bodies
+        .get(&id)
+        .ok_or_else(|| invalid(format!("{id} is not in the context")))?;
+    match &body.geometry {
+        BodyGeometry::Brep(brep) => brep.try_clone(),
+        BodyGeometry::Point { .. } => Err(invalid(format!(
+            "{id} is not a body SMLib can work on: a boolean needs two bodies with geometry"
+        ))),
     }
 }
 
@@ -1100,15 +1459,10 @@ fn rollback(state: &mut ContextState) {
     state.clock = state.clock.saturating_add(1);
     let generation = state.clock;
     for (id, snapshot) in frame.snapshots {
-        state.bodies.insert(
-            id,
-            BodyRecord {
-                meta: snapshot.meta,
-                generation,
-                geometry: snapshot.geometry,
-                topology: None,
-            },
-        );
+        let BodySnapshot { meta, geometry, .. } = snapshot;
+        state
+            .bodies
+            .insert(id, BodyRecord::fresh(meta, generation, geometry));
     }
     state
         .bodies
@@ -1133,6 +1487,194 @@ fn topology_of(state: &mut ContextState, id: BodyId) -> Option<Rc<LogicalTopolog
     };
     body.topology = Some(view.clone());
     Some(view)
+}
+
+/// What SMLib measures per face of a body, built now if there is none for
+/// its generation. The faces are those of the body's topology view; a face
+/// SMLib has but the view hides is not measured.
+fn measures_of(state: &mut ContextState, id: BodyId) -> Option<Rc<FaceMeasures>> {
+    let view = topology_of(state, id)?;
+    if let Some(body) = state.bodies.get(&id) {
+        if let Some(measures) = &body.measures {
+            return Some(measures.clone());
+        }
+    }
+    let BodyGeometry::Brep(brep) = &mut state.bodies.get_mut(&id)?.geometry else {
+        return None;
+    };
+    let snapshot = brep.inspect(true).ok()?;
+    // A face FeatureScript sees can be made of more than one of SMLib's: its
+    // area is the sum, and its box the one around them all.
+    let mut faces = BTreeMap::new();
+    for face in view.faces() {
+        let mut measure: Option<(f64, BBox3)> = None;
+        for raw in &face.raw {
+            if let Some(info) = snapshot.faces.get(crate::num::widen(raw.index)) {
+                measure = Some(match measure {
+                    None => (info.area, info.bbox),
+                    Some((area, bbox)) => (area + info.area, enclosing(bbox, info.bbox)),
+                });
+            }
+        }
+        if let Some(measure) = measure {
+            faces.insert(face.tag, measure);
+        }
+    }
+    let measures = Rc::new(FaceMeasures { faces });
+    if let Some(body) = state.bodies.get_mut(&id) {
+        body.measures = Some(measures.clone());
+    }
+    Some(measures)
+}
+
+/// Move what the context keeps about a body besides SMLib's geometry by the
+/// 4×4 `matrix`, after the geometry itself was moved.
+fn transform_meta(state: &mut ContextState, id: BodyId, matrix: &[f64; 16]) -> Result<(), SmError> {
+    let Some(body) = state.bodies.get_mut(&id) else {
+        return Err(invalid(format!("{id} is not in the context")));
+    };
+    if let Some(frame) = body.meta.plane {
+        body.meta.plane = Some(transform_plane(frame, matrix)?);
+    }
+    if let Some(sketch) = &body.meta.sketch {
+        body.meta.sketch = Some(SketchOrigin {
+            plane: transform_plane(sketch.plane, matrix)?,
+            ..sketch.clone()
+        });
+    }
+    // A boundary that is no longer circles and straight lines (the body was
+    // scaled or sheared) is not kept: there is nothing left to extrude from.
+    body.meta.region = body
+        .meta
+        .region
+        .take()
+        .and_then(|region| transform_region(&region, matrix))
+        .map(Rc::new);
+    if let BodyGeometry::Point { position, .. } = &mut body.geometry {
+        *position = transform_point(*position, matrix);
+    }
+    Ok(())
+}
+
+/// A point moved by the 4×4 `matrix`.
+fn transform_point(point: [f64; 3], matrix: &[f64; 16]) -> [f64; 3] {
+    let [x, y, z] = point;
+    [
+        matrix[0] * x + matrix[1] * y + matrix[2] * z + matrix[3],
+        matrix[4] * x + matrix[5] * y + matrix[6] * z + matrix[7],
+        matrix[8] * x + matrix[9] * y + matrix[10] * z + matrix[11],
+    ]
+}
+
+/// A plane frame moved by the 4×4 `matrix`, as the standard library moves a
+/// `Plane` (`transform.fs`): the origin and the x axis as points and
+/// directions, the normal as a co-vector, by the inverse transpose.
+fn transform_plane(frame: PlaneFrame, matrix: &[f64; 16]) -> Result<PlaneFrame, SmError> {
+    let linear = |v: [f64; 3]| {
+        [
+            matrix[0] * v[0] + matrix[1] * v[1] + matrix[2] * v[2],
+            matrix[4] * v[0] + matrix[5] * v[1] + matrix[6] * v[2],
+            matrix[8] * v[0] + matrix[9] * v[1] + matrix[10] * v[2],
+        ]
+    };
+    let cofactor = [
+        [
+            matrix[5] * matrix[10] - matrix[6] * matrix[9],
+            matrix[6] * matrix[8] - matrix[4] * matrix[10],
+            matrix[4] * matrix[9] - matrix[5] * matrix[8],
+        ],
+        [
+            matrix[2] * matrix[9] - matrix[1] * matrix[10],
+            matrix[0] * matrix[10] - matrix[2] * matrix[8],
+            matrix[1] * matrix[8] - matrix[0] * matrix[9],
+        ],
+        [
+            matrix[1] * matrix[6] - matrix[2] * matrix[5],
+            matrix[2] * matrix[4] - matrix[0] * matrix[6],
+            matrix[0] * matrix[5] - matrix[1] * matrix[4],
+        ],
+    ];
+    // The cofactor matrix is the inverse transpose up to a factor, which a
+    // direction does not keep.
+    let covector = |v: [f64; 3]| {
+        [
+            cofactor[0][0] * v[0] + cofactor[0][1] * v[1] + cofactor[0][2] * v[2],
+            cofactor[1][0] * v[0] + cofactor[1][1] * v[1] + cofactor[1][2] * v[2],
+            cofactor[2][0] * v[0] + cofactor[2][1] * v[1] + cofactor[2][2] * v[2],
+        ]
+    };
+    let unit = |v: [f64; 3]| -> Result<[f64; 3], SmError> {
+        let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        (length.is_finite() && length > 0.0)
+            .then_some(v.map(|x| x / length))
+            .ok_or_else(|| invalid("the transform flattens the plane"))
+    };
+    Ok(PlaneFrame {
+        origin: transform_point(frame.origin, matrix),
+        x_axis: unit(linear(frame.x_axis))?,
+        normal: unit(covector(frame.normal))?,
+    })
+}
+
+/// A region's boundary moved by the 4×4 `matrix`. `None` where a circle
+/// stops being one, as it does under a scaling or a shear.
+pub(crate) fn transform_region(region: &Region, matrix: &[f64; 16]) -> Option<Region> {
+    let linear = |v: [f64; 3]| {
+        [
+            matrix[0] * v[0] + matrix[1] * v[1] + matrix[2] * v[2],
+            matrix[4] * v[0] + matrix[5] * v[1] + matrix[6] * v[2],
+            matrix[8] * v[0] + matrix[9] * v[1] + matrix[10] * v[2],
+        ]
+    };
+    let loops = region
+        .loops
+        .iter()
+        .map(|curve| {
+            curve
+                .iter()
+                .map(|curve| match *curve {
+                    CurveInput::Line { start, end } => Some(CurveInput::Line {
+                        start: transform_point(start, matrix),
+                        end: transform_point(end, matrix),
+                    }),
+                    CurveInput::CircleArc {
+                        center,
+                        x_axis,
+                        y_axis,
+                        radius,
+                        start_deg,
+                        end_deg,
+                    } => {
+                        let (x, y) = (linear(x_axis), linear(y_axis));
+                        let (lx, ly) = (
+                            x.iter().map(|c| c * c).sum::<f64>().sqrt(),
+                            y.iter().map(|c| c * c).sum::<f64>().sqrt(),
+                        );
+                        let orthogonal = x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>().abs();
+                        // The image is a circle if the two axes stay
+                        // perpendicular and of one length.
+                        (lx > 0.0
+                            && ly > 0.0
+                            && (lx * ly).is_finite()
+                            && orthogonal <= 1e-9 * lx * ly
+                            && (lx - ly).abs() <= 1e-9 * lx)
+                            .then(|| CurveInput::CircleArc {
+                                center: transform_point(center, matrix),
+                                x_axis: x.map(|c| c / lx),
+                                y_axis: y.map(|c| c / ly),
+                                radius: radius * lx,
+                                start_deg,
+                                end_deg,
+                            })
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(Region {
+        loops,
+        depth: region.depth,
+    })
 }
 
 /// Give the entities of a body their tags and their creation records.

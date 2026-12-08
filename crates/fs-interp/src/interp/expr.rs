@@ -3,11 +3,13 @@
 use super::{return_block, Interp};
 use crate::env::Env;
 use crate::error::{Error, EvalResult};
+use crate::intrinsics::quantity;
 use crate::num::trunc_usize;
-use crate::value::{FnKind, Map, Value};
+use crate::value::{map_insert, FnKind, Map, Value};
 use fs_syntax::ast::{
     AssignOp, BinaryOp, Expr, ExprKind, FunctionSig, LambdaBody, MapEntry, UnaryOp,
 };
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 impl Interp {
@@ -348,6 +350,27 @@ impl Interp {
                 if let Some(n) = v.as_number() {
                     return Ok(Value::Number(-n));
                 }
+                // A quantity (`1 * meter`) is negated in its value, unit and
+                // all: the standard library defines no unary `operator-` for
+                // one, and `abs` applies it to quantities.
+                if let Some((n, _)) = quantity(&v) {
+                    let Some(map) = v.as_map() else {
+                        return Err(Error::type_error(format!(
+                            "unary `-` applied to a {}",
+                            v.type_name()
+                        )));
+                    };
+                    let mut negated = Map::new();
+                    for (key, member) in map.iter() {
+                        let member = if *key == Value::from("value") {
+                            Value::Number(-n)
+                        } else {
+                            member.clone()
+                        };
+                        map_insert(&mut negated, key.clone(), member);
+                    }
+                    return Ok(v.retag(Value::map(negated)));
+                }
                 let overloads = self.overloads(env, "operator-");
                 let unary: Vec<_> = overloads
                     .iter()
@@ -451,6 +474,18 @@ impl Interp {
                 _ => {}
             }
         }
+        // Two quantities of one kind (`1 * meter` against `1 * inch`) compare
+        // by their values. The standard library's `min` and `max` rely on it,
+        // and it defines no `operator<` of its own.
+        if let Some(order) = quantity_cmp(op, &l, &r) {
+            return Ok(Value::Bool(match op {
+                Lt => order == Ordering::Less,
+                Le => order != Ordering::Greater,
+                Gt => order == Ordering::Greater,
+                Ge => order != Ordering::Less,
+                _ => Ordering::Equal == order,
+            }));
+        }
 
         // Everything else goes through user-defined operator overloads.
         // `>` / `<=` / `>=` are derived from `operator<`.
@@ -511,6 +546,31 @@ impl Interp {
         } else {
             Ok(result)
         }
+    }
+}
+
+/// How two quantities stand under an ordering.
+///
+/// * Two of one kind (`1 * meter` against `1 * inch`) by their values: the
+///   standard library's `min` and `max` rely on it.
+/// * A quantity against a plain zero, whatever its unit: its `abs` is
+///   `value < 0 ? -value : value`.
+///
+/// `None` unless `op` is an ordering and one of those is the case. Anything
+/// else is left to the usual error.
+fn quantity_cmp(op: BinaryOp, l: &Value, r: &Value) -> Option<Ordering> {
+    if !matches!(
+        op,
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    ) {
+        return None;
+    }
+    let order = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
+    match (quantity(l), quantity(r)) {
+        (Some((a, unit_a)), Some((b, unit_b))) => (unit_a == unit_b).then(|| order(a, b)),
+        (Some((a, _)), None) if r.as_number() == Some(0.0) => Some(order(a, 0.0)),
+        (None, Some((b, _))) if l.as_number() == Some(0.0) => Some(order(0.0, b)),
+        _ => None,
     }
 }
 

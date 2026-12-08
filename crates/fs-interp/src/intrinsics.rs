@@ -97,6 +97,17 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
 // helpers
 // ---------------------------------------------------------------------------
 
+/// A quantity (`1 * meter`) as its value and its unit: `None` for anything
+/// that is not `{ "value" : number, "unit" : { ... } }` with a unit.
+pub(crate) fn quantity(value: &Value) -> Option<(f64, Value)> {
+    if value.as_map()?.len() != 2 {
+        return None;
+    }
+    let number = value.get(&Value::from("value"))?.as_number()?;
+    let unit = value.get(&Value::from("unit"))?;
+    (!unit.as_map()?.is_empty()).then_some((number, unit))
+}
+
 fn arg(args: &[Value], i: usize) -> EvalResult<&Value> {
     args.get(i).ok_or_else(|| {
         Error::runtime(format!(
@@ -267,13 +278,35 @@ fn range(args: &[Value]) -> EvalResult<Value> {
 fn normalize(args: &[Value]) -> EvalResult<Value> {
     let src = arg(args, 0)?;
     let arr = arg_array(args, 0)?;
+    // A plain number, or the value of a quantity: a vector of quantities
+    // (`vector(1, 2, 3) * meter`) has them all of one kind, and the result is
+    // unitless, as `vector.fs` documents, so the unit divides out.
+    let mut unit: Option<Value> = None;
     let nums: Vec<f64> = arr
         .iter()
         .map(|v| {
-            v.as_number()
-                .ok_or_else(|| Error::type_error("@normalize: expected numeric array"))
+            if let Some(number) = v.as_number() {
+                return Ok(number);
+            }
+            let (number, its_unit) = quantity(v)
+                .ok_or_else(|| Error::type_error("@normalize: expected numeric array"))?;
+            match &unit {
+                None => unit = Some(its_unit),
+                Some(first) if *first == its_unit => {}
+                Some(_) => {
+                    return Err(Error::type_error(
+                        "@normalize: expected quantities of one kind",
+                    ));
+                }
+            }
+            Ok(number)
         })
         .collect::<EvalResult<_>>()?;
+    if unit.is_some() && arr.iter().any(|v| v.as_number().is_some()) {
+        return Err(Error::type_error(
+            "@normalize: expected quantities of one kind",
+        ));
+    }
     let len = nums.iter().map(|x| x * x).sum::<f64>().sqrt();
     if len == 0.0 {
         return Err(Error::runtime("@normalize: zero-length vector"));

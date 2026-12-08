@@ -25,12 +25,18 @@
 //! `try` cannot swallow. It is counted in [`CadKernel::unhandled`].
 
 pub mod context;
+mod eval;
 pub mod naming;
+mod num;
+mod ops;
+pub mod query;
+pub mod sketch;
+pub mod stubs;
 pub mod topology;
 
 pub use context::{
-    BodyId, BodyKind, Boolean, CadContext, EntityRef, FeatureRecord, FeatureStatus, NewBody,
-    PlaneFrame, StatusType,
+    BodyId, BodyKind, BodyOptions, Boolean, CadContext, EntityRef, FaceMeasures, FeatureRecord,
+    FeatureStatus, NewBody, PlaneFrame, Region, SketchOrigin, StatusType,
 };
 pub use naming::{
     CreationIndex, CreationOrigin, CreationRecord, EntityKind, EntityTag, Id, TagAllocator,
@@ -49,6 +55,8 @@ use fs_interp::EvalResult;
 use smlib::{SmBrep, SmError};
 
 use crate::naming::id_of;
+use crate::query::Resolver;
+use crate::stubs::Answer;
 
 /// The standard library version a context is made at when `@newContext` is
 /// not given one: std 2960.
@@ -71,6 +79,8 @@ pub struct CadKernel {
     /// Builtins this kernel was asked for and does not implement, with how
     /// often.
     pub unhandled: RefCell<BTreeMap<String, u64>>,
+    /// Stubs ([`stubs`]) an answer rested on, with how often each was used.
+    stubs_used: RefCell<BTreeMap<String, u64>>,
 }
 
 impl Default for CadKernel {
@@ -79,6 +89,7 @@ impl Default for CadKernel {
             next_context: Cell::new(0),
             default_version: STD_VERSION,
             unhandled: RefCell::new(BTreeMap::new()),
+            stubs_used: RefCell::new(BTreeMap::new()),
         }
     }
 }
@@ -102,6 +113,67 @@ impl CadKernel {
             .iter()
             .map(|(name, n)| (name.clone(), *n))
             .collect()
+    }
+
+    /// The stubs an answer rested on, with how often each was used. A build
+    /// whose result depends on one is a build to say so of.
+    pub fn stubs_used(&self) -> Vec<(String, u64)> {
+        self.stubs_used
+            .borrow()
+            .iter()
+            .map(|(name, n)| (name.clone(), *n))
+            .collect()
+    }
+
+    /// Run a query resolver over `context`. Each stub its answer rests on is
+    /// counted in [`CadKernel::stubs_used`].
+    pub(crate) fn with_resolver<T>(
+        &self,
+        context: &CadContext,
+        run: impl FnOnce(&mut Resolver<'_>) -> T,
+    ) -> T {
+        let used: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let outcome = run(&mut Resolver::new(context, &mut |stub| {
+            used.borrow_mut().push(stub)
+        }));
+        for stub in used.borrow().iter() {
+            self.note_stub(stub);
+        }
+        outcome
+    }
+
+    fn note_stub(&self, name: &'static str) {
+        let mut used = self.stubs_used.borrow_mut();
+        let count = used.entry(name.to_string()).or_default();
+        *count = count.saturating_add(1);
+    }
+
+    /// The answer of a builtin that is registered as a stub
+    /// ([`stubs`]), counted as used. `None` where `name` is no stub.
+    fn stubbed(&self, name: &str) -> Option<BuiltinResult> {
+        let stub = stubs::builtin(name)?;
+        self.note_stub(stub.name);
+        Some(match stub.answer {
+            Answer::Nothing => BuiltinResult::Value(Value::Undefined),
+            Answer::No => BuiltinResult::Value(Value::Bool(false)),
+            Answer::IdentityTransform => BuiltinResult::Value(identity_transform()),
+            Answer::EmptyArray => BuiltinResult::Value(Value::array(Vec::new())),
+            Answer::EmptyMap => BuiltinResult::Value(Value::empty_map()),
+            // Those are answers to queries, which the resolver gives: no
+            // builtin stub carries one, so this arm is dead until one is
+            // registered — it would then answer nothing here, and a builtin
+            // stub like that must be given its answer instead.
+            Answer::Absent | Answer::Pass => BuiltinResult::NotHandled,
+        })
+    }
+
+    /// `@transientIdToString(transientId)`: the id as a string to show. The
+    /// transient ids this kernel makes are strings by construction (ADR-015).
+    fn transient_id_to_string(args: &[Value]) -> BuiltinResult {
+        match args.first().and_then(Value::as_str) {
+            Some(id) => BuiltinResult::Value(Value::from(id)),
+            None => BuiltinResult::Error("expects a transient id, a string".into()),
+        }
     }
 
     /// Roll back every open feature of a context, innermost first. For a
@@ -298,8 +370,15 @@ impl CadKernel {
                         "`width` and `height` must be positive lengths".into(),
                     );
                 }
+                // A construction object, as the Origin planes are: there to
+                // build on, not part of the model.
+                let options = BodyOptions {
+                    plane: Some(plane),
+                    construction: true,
+                    ..BodyOptions::default()
+                };
                 let body = plane_sheet(plane, width, height)
-                    .and_then(|body| context.add_body(id, Some(plane), NewBody::Brep(body)));
+                    .and_then(|body| context.add_body_with(id, options, NewBody::Brep(body)));
                 added(body)
             }
             // Cannot be: `builtin` sends only the names above here.
@@ -309,7 +388,31 @@ impl CadKernel {
 }
 
 impl Kernel for CadKernel {
+    /// With `FS_KERNEL_TRACE` set in the environment, every builtin the
+    /// standard library reaches, and what came of it, goes to stderr.
     fn builtin(&self, name: &str, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
+        let answer = self.answer(name, args, host);
+        if std::env::var_os("FS_KERNEL_TRACE").is_some() {
+            // An operation's definition goes with it: what the standard
+            // library asked for, beyond its name.
+            let definition = args
+                .get(2)
+                .filter(|_| name.starts_with("@op"))
+                .map(|definition| format!(" {definition}"))
+                .unwrap_or_default();
+            eprintln!("fs-kernel: {name}{definition} -> {}", said(&answer));
+        }
+        answer
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl CadKernel {
+    /// What the standard library is answered for one builtin call.
+    fn answer(&self, name: &str, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
         match name {
             "@newContext" => {
                 let version = match args.first() {
@@ -323,7 +426,7 @@ impl Kernel for CadKernel {
                         }
                     },
                 };
-                BuiltinResult::Value(Value::native(self.new_context(version)))
+                BuiltinResult::Value(self.new_context(version).into_value())
             }
             "@isContext" => BuiltinResult::Value(Value::Bool(context_arg(args).is_some())),
             "@getCurrentVersion" => match context_arg(args) {
@@ -383,7 +486,18 @@ impl Kernel for CadKernel {
             | "@setFeatureComputedParameter"
             | "@recordQuery" => self.feature_record(name, args, host),
             "@opPoint" | "@opPlane" | "@opSphere" => self.operation(name, args, host),
-            _ => {
+            "@transientIdToString" => Self::transient_id_to_string(args),
+            // A stub's answer; then what is drawn on a sketch, what changes
+            // the bodies, what a query comes to.
+            other => {
+                let found = self.stubbed(other).or_else(|| {
+                    sketch::builtin(other, args)
+                        .or_else(|| ops::builtin(self, other, args))
+                        .or_else(|| eval::builtin(self, other, args, host))
+                });
+                if let Some(result) = found {
+                    return result;
+                }
                 let mut unhandled = self.unhandled.borrow_mut();
                 let count = unhandled.entry(name.to_string()).or_default();
                 *count = count.saturating_add(1);
@@ -391,9 +505,16 @@ impl Kernel for CadKernel {
             }
         }
     }
+}
 
-    fn as_any(&self) -> &dyn Any {
-        self
+/// How a builtin's outcome reads in the trace.
+fn said(answer: &BuiltinResult) -> String {
+    match answer {
+        BuiltinResult::Value(value) => format!("a value ({})", value.type_name()),
+        BuiltinResult::NotHandled => "not built".to_string(),
+        BuiltinResult::Throw(value) => format!("thrown {value}"),
+        BuiltinResult::Error(message) => format!("an error: {message}"),
+        BuiltinResult::Fail(error) => format!("{error}"),
     }
 }
 
@@ -401,18 +522,18 @@ impl Kernel for CadKernel {
 // Reading FeatureScript values
 // ---------------------------------------------------------------------------
 
-fn context_arg(args: &[Value]) -> Option<&CadContext> {
+pub(crate) fn context_arg(args: &[Value]) -> Option<&CadContext> {
     args.first().and_then(|arg| arg.as_native::<CadContext>())
 }
 
-fn id_arg(args: &[Value], at: usize) -> Option<Id> {
+pub(crate) fn id_arg(args: &[Value], at: usize) -> Option<Id> {
     args.get(at).and_then(id_of)
 }
 
 /// A length in metres. FeatureScript writes one as
 /// `{ "value" : 2.54, "unit" : { "centimeter" : 1 } }`, in any unit, so
 /// anything that is not a multiple of a metre is not a length.
-fn length_m(value: &Value) -> Option<f64> {
+pub(crate) fn length_m(value: &Value) -> Option<f64> {
     let number = value.get(&Value::from("value"))?.as_number()?;
     let unit = value.get(&Value::from("unit"))?;
     let mut exponents: Vec<(String, f64)> = Vec::new();
@@ -424,7 +545,7 @@ fn length_m(value: &Value) -> Option<f64> {
 }
 
 /// A 3D vector of lengths, in metres.
-fn length_vector_m(value: &Value) -> Option<[f64; 3]> {
+pub(crate) fn length_vector_m(value: &Value) -> Option<[f64; 3]> {
     let [x, y, z] = value.as_array()?.as_slice() else {
         return None;
     };
@@ -432,20 +553,53 @@ fn length_vector_m(value: &Value) -> Option<[f64; 3]> {
 }
 
 /// A 3D direction.
-fn direction(value: &Value) -> Option<[f64; 3]> {
+pub(crate) fn direction(value: &Value) -> Option<[f64; 3]> {
     let [x, y, z] = value.as_array()?.as_slice() else {
         return None;
     };
     Some([x.as_number()?, y.as_number()?, z.as_number()?])
 }
 
-fn plane_frame(value: &Value) -> Option<PlaneFrame> {
+pub(crate) fn plane_frame(value: &Value) -> Option<PlaneFrame> {
     let member = |name: &str| value.get(&Value::from(name));
     Some(PlaneFrame {
         origin: length_vector_m(&member("origin")?)?,
         normal: direction(&member("normal")?)?,
         x_axis: direction(&member("x")?)?,
     })
+}
+
+/// The name of an enum member: of a value that is one, or for something
+/// written by hand the string in its place.
+pub(crate) fn member_name(value: &Value) -> Option<String> {
+    match value.untagged() {
+        Value::Enum(member) => Some(member.name().to_string()),
+        Value::Str(name) => Some(name.to_string()),
+        _ => None,
+    }
+}
+
+/// The transform that changes nothing, as a pattern's transforms are
+/// returned: unitless, for the standard library to turn into a `Transform`
+/// (`transformFromBuiltin`).
+fn identity_transform() -> Value {
+    let row = |x: f64, y: f64, z: f64| Value::array(vec![x.into(), y.into(), z.into()]);
+    let mut transform = Map::new();
+    map_insert(
+        &mut transform,
+        Value::from("linear"),
+        Value::array(vec![
+            row(1.0, 0.0, 0.0),
+            row(0.0, 1.0, 0.0),
+            row(0.0, 0.0, 1.0),
+        ]),
+    );
+    map_insert(
+        &mut transform,
+        Value::from("translation"),
+        row(0.0, 0.0, 0.0),
+    );
+    Value::map(transform)
 }
 
 /// The side of a construction plane of the usual size, as
@@ -479,18 +633,10 @@ fn default_plane_size(host: &mut dyn Host) -> f64 {
 // Geometry
 // ---------------------------------------------------------------------------
 
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
 /// A construction plane as a sheet body: `width` by `height`, centred on the
 /// plane's origin, with the plane's x and y axes for sides.
 fn plane_sheet(plane: PlaneFrame, width: f64, height: f64) -> Result<SmBrep, SmError> {
-    let y_axis = cross(plane.normal, plane.x_axis);
+    let y_axis = plane.y_axis();
     let corner = [
         plane.origin[0] - width / 2.0 * plane.x_axis[0] - height / 2.0 * y_axis[0],
         plane.origin[1] - width / 2.0 * plane.x_axis[1] - height / 2.0 * y_axis[1],
@@ -588,9 +734,16 @@ mod tests {
             normal: [0.0, 0.0, 1.0],
             x_axis: [1.0, 0.0, 0.0],
         };
-        let y_axis = cross(plane.normal, plane.x_axis);
-        assert_eq!(y_axis, [0.0, 1.0, 0.0]);
-        // Right-handed: x, y, normal.
-        assert_eq!(cross(plane.x_axis, y_axis), plane.normal);
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        // y is along the normal crossed with x...
+        assert_eq!(plane.y_axis(), [0.0, 1.0, 0.0]);
+        // ...so that x, y, normal is right-handed.
+        assert_eq!(cross(plane.x_axis, plane.y_axis()), plane.normal);
     }
 }
