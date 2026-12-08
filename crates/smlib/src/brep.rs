@@ -220,6 +220,29 @@ impl SmBrep {
         self.run_boolean(tool, smlib_sys::sm_boolean_intersection)
     }
 
+    /// Fillets the edges at `edge_indices` (positions in the edge list that
+    /// [`SmBrep::inspect`] reports for the current topology) with a constant
+    /// radius circular fillet. Mutates `self` in place; on failure it may be
+    /// partially modified — clone first if rollback is required.
+    pub fn fillet_edges(&mut self, edge_indices: &[u32], radius: f64) -> Result<()> {
+        init_context()?;
+        if edge_indices.is_empty() {
+            return Err(SmError::new(
+                SmStatus::InvalidInput,
+                "fillet_edges requires at least one edge",
+            ));
+        }
+        let st = unsafe {
+            smlib_sys::sm_fillet_edges(
+                self.ptr.as_ptr(),
+                edge_indices.as_ptr(),
+                len_u32(edge_indices.len(), "fillet_edges edges")?,
+                radius,
+            )
+        };
+        check_status(st)
+    }
+
     /// Applies a row-major 4x4 column-vector affine matrix (`p' = M * p`).
     pub fn transform_4x4(&mut self, matrix_row_major: &[f64; 16]) -> Result<()> {
         init_context()?;

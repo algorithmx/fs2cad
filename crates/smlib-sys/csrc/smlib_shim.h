@@ -218,21 +218,26 @@ int32_t sm_boolean_union(SmShimBrep* target, SmShimBrep* tool, int32_t* out_tool
 int32_t sm_boolean_difference(SmShimBrep* target, SmShimBrep* tool, int32_t* out_tool_consumed, SmShimBrep** out_result);
 int32_t sm_boolean_intersection(SmShimBrep* target, SmShimBrep* tool, int32_t* out_tool_consumed, SmShimBrep** out_result);
 
-// 6. Transforms (row-major 4x4 column-vector affine matrix M: p' = M * p)
+// 6. Constant-radius circular fillet of selected edges (indices into the brep's
+// current edge list, as sm_brep_inspect reports it). Mutates the brep in place;
+// on failure it may be partially modified (M0.5: the caller keeps a rescue copy).
+int32_t sm_fillet_edges(SmShimBrep* brep, const uint32_t* edge_indices, uint32_t edge_count, double radius);
+
+// 7. Transforms (row-major 4x4 column-vector affine matrix M: p' = M * p)
 int32_t sm_brep_transform(SmShimBrep* brep, const double matrix_row_major_4x4[16]);
 
-// 7. Measurements & validity
+// 8. Measurements & validity
 int32_t sm_brep_mass_properties(const SmShimBrep* brep, double relative_accuracy, SmShimMassProperties* out_props);
 int32_t sm_brep_volume(const SmShimBrep* brep, double relative_accuracy, double* out_volume);
 int32_t sm_brep_area(SmShimBrep* brep, double relative_accuracy, double* out_area);
 int32_t sm_brep_bbox(const SmShimBrep* brep, int32_t tight, SmShimBBox* out_bbox);
 int32_t sm_brep_is_manifold(const SmShimBrep* brep, int32_t* out_is_manifold);
 
-// 8. Topology inspection snapshot
+// 9. Topology inspection snapshot
 int32_t sm_brep_inspect(SmShimBrep* brep, int32_t include_face_areas, SmShimTopoSnapshot* out_snapshot);
 void sm_topo_snapshot_free(SmShimTopoSnapshot* snapshot);
 
-// 9. Persistent SmLongAttribute entity tags
+// 10. Persistent SmLongAttribute entity tags
 int32_t sm_face_set_tag(SmShimBrep* brep, uint32_t face_idx, int64_t tag);
 int32_t sm_face_get_tag(const SmShimBrep* brep, uint32_t face_idx, int32_t* out_has_tag, int64_t* out_tag);
 int32_t sm_edge_set_tag(SmShimBrep* brep, uint32_t edge_idx, int64_t tag);
@@ -240,7 +245,7 @@ int32_t sm_edge_get_tag(const SmShimBrep* brep, uint32_t edge_idx, int32_t* out_
 int32_t sm_vertex_set_tag(SmShimBrep* brep, uint32_t vertex_idx, int64_t tag);
 int32_t sm_vertex_get_tag(const SmShimBrep* brep, uint32_t vertex_idx, int32_t* out_has_tag, int64_t* out_tag);
 
-// 10. Tessellation & .smb I/O
+// 11. Tessellation & .smb I/O
 int32_t sm_brep_tessellate(SmShimBrep* brep, const SmShimTessParams* params, SmShimTriMesh* out_mesh);
 void sm_tri_mesh_free(SmShimTriMesh* mesh);
 int32_t sm_brep_save_smb(const SmShimBrep* brep, const char* path, int32_t ascii);

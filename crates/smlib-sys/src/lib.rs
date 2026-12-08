@@ -301,6 +301,13 @@ extern "C" {
         out_result: *mut *mut SmShimBrep,
     ) -> i32;
 
+    pub fn sm_fillet_edges(
+        brep: *mut SmShimBrep,
+        edge_indices: *const u32,
+        edge_count: u32,
+        radius: f64,
+    ) -> i32;
+
     pub fn sm_brep_transform(brep: *mut SmShimBrep, matrix_row_major_4x4: *const f64) -> i32;
 
     pub fn sm_brep_mass_properties(

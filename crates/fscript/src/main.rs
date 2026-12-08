@@ -38,6 +38,8 @@ fn main() -> ExitCode {
         "stats" => stats(rest),
         "eval" => eval(rest),
         "std-check" => std_check(rest),
+        "build" => build(rest),
+        "diff" => diff(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(true)
@@ -65,7 +67,12 @@ const USAGE: &str = "usage:
   fscript eval --std <dir> [-m <module.fs>] <expr>
                                    evaluate <expr> in a std-library module's scope (default geometry.fs)
   fscript std-check --std <dir> [--verbose]
-                                   load the whole std library and evaluate every top-level constant";
+                                   load the whole std library and evaluate every top-level constant
+  fscript build --smb <file>[:<name>]... --out <dir> [--step] [--stl] [--report]
+                                   [--reproducible] [--keep-smb] [--smlib2step <bin>]
+                                   export .smb bodies to STEP AP242, binary STL and report.json
+  fscript diff <ours.json> <ref.json> [--step <ours.step>] [--smlib2step <bin>]
+                                   compare reports within PLAN §5 tolerances (exit 1 on failure)";
 
 /// A `usize` as an `f64`, rounded to nearest like the `as` cast.
 fn to_f64(n: usize) -> f64 {
@@ -377,4 +384,227 @@ fn std_check(args: &[String]) -> std::io::Result<bool> {
         }
     }
     Ok(true)
+}
+
+// ---- build / diff (M0.5: export & verification spike) ----------------------
+
+fn io_other<E>(e: E) -> std::io::Error
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    std::io::Error::other(e)
+}
+
+fn build(args: &[String]) -> std::io::Result<bool> {
+    use fs_export::BrepExporter;
+    let mut smb_inputs: Vec<(PathBuf, String)> = Vec::new();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut tool: Option<PathBuf> = None;
+    let mut do_step = false;
+    let mut do_stl = false;
+    let mut do_report = false;
+    let mut reproducible = false;
+    let mut keep_smb = false;
+
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(arg) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match arg {
+            "--smb" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("build: --smb needs a path");
+                    return Ok(false);
+                };
+                let (path, name) = match v.split_once(':') {
+                    Some((p, n)) => (PathBuf::from(p), n.to_string()),
+                    None => {
+                        let p = PathBuf::from(v);
+                        let n = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "part".to_string());
+                        (p, n)
+                    }
+                };
+                smb_inputs.push((path, name));
+                i = i.saturating_add(2);
+            }
+            "--out" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("build: --out needs a directory");
+                    return Ok(false);
+                };
+                out_dir = Some(PathBuf::from(v));
+                i = i.saturating_add(2);
+            }
+            "--smlib2step" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("build: --smlib2step needs a path");
+                    return Ok(false);
+                };
+                tool = Some(PathBuf::from(v));
+                i = i.saturating_add(2);
+            }
+            "--step" => {
+                do_step = true;
+                i = i.saturating_add(1);
+            }
+            "--stl" => {
+                do_stl = true;
+                i = i.saturating_add(1);
+            }
+            "--report" => {
+                do_report = true;
+                i = i.saturating_add(1);
+            }
+            "--reproducible" => {
+                reproducible = true;
+                i = i.saturating_add(1);
+            }
+            "--keep-smb" => {
+                keep_smb = true;
+                i = i.saturating_add(1);
+            }
+            other => {
+                eprintln!("build: unknown argument `{other}`");
+                return Ok(false);
+            }
+        }
+    }
+
+    if smb_inputs.is_empty() {
+        eprintln!("build: at least one --smb <file> is required");
+        return Ok(false);
+    }
+    if !do_step && !do_stl && !do_report {
+        eprintln!("build: nothing to do; pass --step, --stl and/or --report");
+        return Ok(false);
+    }
+    let Some(out_dir) = out_dir else {
+        eprintln!("build: --out <dir> is required");
+        return Ok(false);
+    };
+    std::fs::create_dir_all(&out_dir)?;
+
+    let opts = fs_export::ExportOptions {
+        reproducible,
+        keep_smb,
+    };
+    for (path, name) in &smb_inputs {
+        let mut brep = smlib::SmBrep::load_smb(path, false, true).map_err(io_other)?;
+        if do_step {
+            let exporter = fs_export::StepExporter { tool: tool.clone() };
+            for artifact in exporter
+                .export(&mut brep, name, &out_dir, &opts)
+                .map_err(io_other)?
+            {
+                println!("{name}: {}", artifact_name(&artifact));
+            }
+        }
+        if do_stl {
+            let exporter = fs_export::StlExporter;
+            for artifact in exporter
+                .export(&mut brep, name, &out_dir, &opts)
+                .map_err(io_other)?
+            {
+                println!("{name}: {}", artifact_name(&artifact));
+            }
+        }
+        if do_report {
+            let exporter = fs_export::report::ReportExporter::default();
+            for artifact in exporter
+                .export(&mut brep, name, &out_dir, &opts)
+                .map_err(io_other)?
+            {
+                println!("{name}: {}", artifact_name(&artifact));
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn artifact_name(artifact: &fs_export::Artifact) -> String {
+    match artifact {
+        fs_export::Artifact::Step(p) => format!("STEP {}", p.display()),
+        fs_export::Artifact::Stl(p) => format!("STL {}", p.display()),
+        fs_export::Artifact::Smb(p) => format!("SMB {}", p.display()),
+        fs_export::Artifact::Report(p) => format!("REPORT {}", p.display()),
+    }
+}
+
+fn diff(args: &[String]) -> std::io::Result<bool> {
+    let mut positionals: Vec<String> = Vec::new();
+    let mut step_path: Option<PathBuf> = None;
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(arg) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match arg {
+            "--step" => {
+                let Some(v) = args.get(i.saturating_add(1)) else {
+                    eprintln!("diff: --step needs a path");
+                    return Ok(false);
+                };
+                step_path = Some(PathBuf::from(v));
+                i = i.saturating_add(2);
+            }
+            f if f.starts_with('-') => {
+                eprintln!("diff: unknown argument `{f}`");
+                return Ok(false);
+            }
+            other => {
+                positionals.push(other.to_string());
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    let (Some(ours_path), Some(ref_path)) = (positionals.first(), positionals.get(1)) else {
+        eprintln!("diff: expected <ours.json> <ref.json>");
+        return Ok(false);
+    };
+    let ours = fs_export::Report::read(Path::new(ours_path)).map_err(io_other)?;
+    let reference = fs_export::Report::read(Path::new(ref_path)).map_err(io_other)?;
+    let tol = fs_verify::Tolerances::default();
+    let mut all_ok = true;
+    for part in &ours.parts {
+        let Some(ref_part) = reference.parts.iter().find(|p| p.name == part.name) else {
+            println!("part {}: FAIL — no reference part of that name", part.name);
+            all_ok = false;
+            continue;
+        };
+        for finding in fs_verify::compare_parts(part, ref_part, &tol) {
+            println!(
+                "{} {:>20}: ours={:.9e} ref={:.9e} tol={:.1e} {}",
+                part.name,
+                finding.metric,
+                finding.ours,
+                finding.reference,
+                finding.tolerance,
+                if finding.ok { "OK" } else { "FAIL" }
+            );
+            if !finding.ok {
+                all_ok = false;
+            }
+        }
+        if let Some(step) = &step_path {
+            for finding in fs_verify::verify_step_against(step, ref_part, &tol).map_err(io_other)? {
+                println!(
+                    "{} {:>20}: ours={:.9e} ref={:.9e} tol={:.1e} {}",
+                    part.name,
+                    finding.metric,
+                    finding.ours,
+                    finding.reference,
+                    finding.tolerance,
+                    if finding.ok { "OK" } else { "FAIL" }
+                );
+                if !finding.ok {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    Ok(all_ok)
 }

@@ -76,15 +76,19 @@ dependencies = [
  "fs-export",
  "serde",
  "serde_json",
+ "smlib",
 ]
 
 [[package]]
 name = "fscript"
 version = "0.1.0"
 dependencies = [
+ "fs-export",
  "fs-interp",
  "fs-syntax",
+ "fs-verify",
  "serde_json",
+ "smlib",
 ]
 
 [[package]]

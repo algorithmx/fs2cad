@@ -746,6 +746,37 @@ int32_t sm_boolean_intersection(SmShimBrep* target, SmShimBrep* tool, int32_t* o
     });
 }
 
+int32_t sm_fillet_edges(SmShimBrep* brep, const uint32_t* edge_indices, uint32_t edge_count, double radius) {
+    return ffi_guard("sm_fillet_edges", [&]() -> int32_t {
+        if (!brep || (edge_count != 0 && !edge_indices) || !std::isfinite(radius) ||
+            radius <= SM_EFF_ZERO) {
+            return record_custom_error(SM_SHIM_ERR_INVALID_INPUT, "sm_fillet_edges", "invalid argument");
+        }
+        ensure_context_initialized();
+        SmBrep* b = to_brep(brep);
+        SmTArray<SmEdge*> all_edges;
+        b->GetEdges(all_edges);
+        SmTArray<SmEdge*> edges;
+        for (uint32_t i = 0; i < edge_count; ++i) {
+            if (edge_indices[i] >= all_edges.GetSize()) {
+                return record_custom_error(SM_SHIM_ERR_INVALID_INPUT, "sm_fillet_edges",
+                                           "edge index out of range");
+            }
+            edges.Add(all_edges[edge_indices[i]]);
+        }
+        if (edges.GetSize() == 0) {
+            return record_custom_error(SM_SHIM_ERR_INVALID_INPUT, "sm_fillet_edges", "no edges");
+        }
+        // lXSectType=1: circular; lContinuity=1: G1 (three-edge corners are G1
+        // regardless); dThumbweight=1.0: the documented default.
+        const SmApiStatus st = SmApiFilletEdges(b, edges, radius, 1, 1, 1.0);
+        if (st != SM_SUCCESS) {
+            return record_status_error("SmApiFilletEdges", st);
+        }
+        return SM_SHIM_SUCCESS;
+    });
+}
+
 int32_t sm_brep_transform(SmShimBrep* brep, const double m[16]) {
     return ffi_guard("sm_brep_transform", [&]() -> int32_t {
         if (!brep || !m) {
