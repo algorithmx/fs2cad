@@ -4,7 +4,7 @@
 //! Anything not handled here is offered to the [`crate::kernel::Kernel`].
 
 use crate::error::{Error, EvalResult};
-use crate::value::{Map, Value};
+use crate::value::{map_insert, Map, Value};
 use std::rc::Rc;
 
 /// Returns `None` if `name` is not a pure intrinsic.
@@ -56,11 +56,15 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
                 .map_err(|e| Error::runtime(format!("invalid JSON: {e}")))
         }),
         // ---- math ---------------------------------------------------------
-        "@sqrt" => math1(args, f64::sqrt),
+        // `sqrt`, `log` and `log10` throw on a negative argument, as `math.fs`
+        // documents (`sqrt(-4)`, `log(-1)`); zero gives `-inf` for the logs.
+        "@sqrt" => math1_above(args, "sqrt", f64::sqrt),
         "@floor" => math1(args, f64::floor),
         "@ceil" => math1(args, f64::ceil),
         "@exp" => math1(args, f64::exp),
-        "@log" => math1(args, f64::ln),
+        "@exp2" => math1(args, f64::exp2),
+        "@log" => math1_above(args, "log", f64::ln),
+        "@log10" => math1_above(args, "log10", f64::log10),
         "@sin" => math1(args, f64::sin),
         "@cos" => math1(args, f64::cos),
         "@tan" => math1(args, f64::tan),
@@ -79,6 +83,8 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
                 math1(args, f64::atan)
             }
         }
+        // The counterclockwise angle from `[0, 1]` to `[x, y]` (`units.fs`).
+        "@atan2" => math2(args, f64::atan2),
         "@hypot" => math2(args, f64::hypot),
         "@tolerantSort" => tolerant_sort(args),
         _ => return None,
@@ -136,6 +142,17 @@ fn math1(args: &[Value], f: fn(f64) -> f64) -> EvalResult<Value> {
 
 fn math2(args: &[Value], f: fn(f64, f64) -> f64) -> EvalResult<Value> {
     Ok(Value::Number(f(arg_num(args, 0)?, arg_num(args, 1)?)))
+}
+
+/// A function of one non-negative argument; a negative one throws.
+fn math1_above(args: &[Value], name: &str, f: fn(f64) -> f64) -> EvalResult<Value> {
+    let x = arg_num(args, 0)?;
+    if x < 0.0 {
+        return Err(Error::runtime(format!(
+            "`{name}` is not defined for a negative argument, got {x}"
+        )));
+    }
+    Ok(Value::Number(f(x)))
 }
 
 fn str_fn(args: &[Value], f: impl FnOnce(&str) -> EvalResult<Value>) -> EvalResult<Value> {
@@ -306,7 +323,7 @@ fn merge_maps(args: &[Value]) -> EvalResult<Value> {
     let b = arg_map(args, 1)?;
     let mut out = (**a).clone();
     for (k, v) in b.iter() {
-        out.insert(k.clone(), v.clone());
+        map_insert(&mut out, k.clone(), v.clone());
     }
     Ok(src.retag(Value::map(out)))
 }

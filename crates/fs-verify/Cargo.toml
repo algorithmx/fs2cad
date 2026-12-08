@@ -1,0 +1,12 @@
+[package]
+name = "fs-verify"
+description = "Differential verification harness: tolerances, Hausdorff distance, STEP round-trip, determinism"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fs-export = { path = "../fs-export" }
+serde = { workspace = true }
+serde_json = { workspace = true }

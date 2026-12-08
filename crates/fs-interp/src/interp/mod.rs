@@ -9,60 +9,36 @@ mod expr;
 mod stmt;
 
 use crate::env::{Env, LazyGlobal, Lookup, ModuleEnv};
-use crate::error::{Error, ErrorKind, EvalResult, Flow};
+use crate::error::{Error, ErrorKind, EvalResult, Flow, SourcePos, StackFrame, MAX_STACK_FRAMES};
 use crate::intrinsics;
-use crate::kernel::{BuiltinResult, DetachedKernel, Host, Kernel};
+use crate::kernel::{BuiltinResult, Host, Kernel};
+use crate::loader::{DirLoader, ImportRef, ModuleLoader};
 use crate::value::{EnumDef, FnKind, Function, Overload, TypeDef, Value};
 use fs_syntax::ast::{Block, FunctionSig, ItemKind, Module, Stmt, StmtKind, Version};
-use fs_syntax::{parse_module, Span};
+use fs_syntax::{parse_module, LineIndex, Span};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-/// Supplies module source text for an import path.
-pub trait ModuleLoader {
-    fn source(&self, path: &str) -> Option<String>;
-}
-
-/// Loads `onshape/std/<name>.fs` from a directory (e.g. a checkout of the
-/// standard library mirror). Other paths are taken relative to the same root.
-pub struct DirLoader {
-    pub root: PathBuf,
-}
-
-impl ModuleLoader for DirLoader {
-    fn source(&self, path: &str) -> Option<String> {
-        let rel = path.strip_prefix("onshape/std/").unwrap_or(path);
-        std::fs::read_to_string(self.root.join(rel)).ok()
-    }
-}
-
-/// In-memory modules, for tests and embedding.
-#[derive(Default)]
-pub struct MemoryLoader {
-    pub modules: HashMap<String, String>,
-    /// Consulted for paths not in `modules`.
-    pub fallback: Option<Box<dyn ModuleLoader>>,
-}
-
-impl ModuleLoader for MemoryLoader {
-    fn source(&self, path: &str) -> Option<String> {
-        self.modules
-            .get(path)
-            .cloned()
-            .or_else(|| self.fallback.as_ref().and_then(|f| f.source(path)))
-    }
-}
-
 pub struct Interp {
-    pub kernel: Box<dyn Kernel>,
+    pub kernel: Rc<dyn Kernel>,
     loader: Box<dyn ModuleLoader>,
     modules: HashMap<String, Rc<ModuleEnv>>,
-    /// Call stack for error traces; also bounds recursion.
+    /// Line index of each loaded module's source, for error positions.
+    sources: HashMap<String, LineIndex>,
+    /// Function calls in flight; also bounds recursion.
     call_stack: Vec<String>,
     pub max_call_depth: usize,
+    /// How many `@builtin` dispatches may be in flight at once. A kernel
+    /// builtin that calls back into FeatureScript which reaches another
+    /// `@builtin` nests them; this bounds the nesting.
+    pub max_kernel_depth: usize,
+    kernel_depth: usize,
     /// Module whose code is currently executing (for `@getLanguageVersion`).
     current_module: Option<Rc<ModuleEnv>>,
+    /// The text that spans of the code currently executing refer to: a module
+    /// path, or the label of an expression given to [`Interp::eval_in`].
+    current_text: Option<String>,
     /// Bumped whenever a module is loaded; invalidates overload caches.
     generation: u64,
 }
@@ -82,12 +58,16 @@ const BUILTIN_TYPES: &[&str] = &[
 impl Interp {
     pub fn new(kernel: Box<dyn Kernel>, loader: Box<dyn ModuleLoader>) -> Interp {
         Interp {
-            kernel,
+            kernel: Rc::from(kernel),
             loader,
             modules: HashMap::new(),
+            sources: HashMap::new(),
             call_stack: Vec::new(),
             max_call_depth: 2000,
+            max_kernel_depth: 64,
+            kernel_depth: 0,
             current_module: None,
+            current_text: None,
             generation: 0,
         }
     }
@@ -118,16 +98,36 @@ impl Interp {
     /// Load (or fetch from cache) the module at an import path such as
     /// `onshape/std/geometry.fs`.
     pub fn load_module(&mut self, path: &str) -> EvalResult<Rc<ModuleEnv>> {
-        if let Some(m) = self.modules.get(path) {
+        self.load_import(&ImportRef::new(path))
+    }
+
+    /// Resolve an import through the loader and load what it names. A module
+    /// reached by several import paths (two spellings of one cross-document
+    /// import) is loaded once, under its canonical path.
+    fn load_import(&mut self, import: &ImportRef) -> EvalResult<Rc<ModuleEnv>> {
+        if let Some(m) = self.modules.get(&import.path) {
             return Ok(m.clone());
         }
-        let src = self
-            .loader
-            .source(path)
-            .ok_or_else(|| Error::new(ErrorKind::Load(format!("module not found: {path}"))))?;
-        let ast = parse_module(&src)
-            .map_err(|e| Error::new(ErrorKind::Load(e.render(path, &src).to_string())))?;
-        self.load_parsed(path, Rc::new(ast))
+        let resolved = self.loader.resolve(import).map_err(|e| {
+            let err = Error::new(ErrorKind::Load(e.to_string()));
+            if import.span.is_empty() {
+                err
+            } else {
+                err.at(import.span)
+            }
+        })?;
+        let canonical = resolved.canonical_path.as_deref().unwrap_or(&import.path);
+        if let Some(m) = self.modules.get(canonical) {
+            return Ok(m.clone());
+        }
+        let ast = parse_module(&resolved.source).map_err(|e| {
+            Error::new(ErrorKind::Load(
+                e.render(canonical, &resolved.source).to_string(),
+            ))
+        })?;
+        self.sources
+            .insert(canonical.to_string(), LineIndex::new(&resolved.source));
+        self.load_parsed(canonical, Rc::new(ast))
     }
 
     /// Load a module from an already-parsed AST under the given path.
@@ -172,6 +172,7 @@ impl Interp {
                         env: scope.clone(),
                         module: module.clone(),
                         kind: FnKind::Predicate,
+                        text: path.to_string(),
                     });
                     module.declare_overload(&p.name.name, ov, item.export);
                 }
@@ -201,7 +202,13 @@ impl Interp {
                 let target = imp.path().ok_or_else(|| {
                     Error::new(ErrorKind::Load("import without a path".into())).at(imp.span)
                 })?;
-                let dep = self.load_module(target)?;
+                let dep = self
+                    .load_import(&ImportRef {
+                        path: target.to_string(),
+                        version: imp.version().map(str::to_string),
+                        span: imp.span,
+                    })
+                    .map_err(|e| self.locate(e, path, path))?;
                 module.imports.borrow_mut().push(dep.clone());
                 if item.export {
                     module.reexports.borrow_mut().push(dep);
@@ -242,7 +249,7 @@ impl Interp {
         for name in names {
             if module.lazy(&name).is_some() {
                 if let Err(e) = self.force_global(module, &name) {
-                    failures.push((name, self.locate(e, &module.path)));
+                    failures.push((name, self.locate(e, &module.path, &module.path)));
                 }
             }
         }
@@ -266,11 +273,13 @@ impl Interp {
         lazy.evaluating.set(true);
         let scope = Env::module_scope(module.clone());
         let saved = self.current_module.replace(module.clone());
+        let saved_text = self.current_text.replace(module.path.clone());
         let result = (|| {
-            let value = match &lazy.init {
+            let mut value = match &lazy.init {
                 Some(e) => self.eval(e, &scope)?,
                 None => Value::Undefined,
             };
+            value.set_function_name(name);
             if let Some(ty) = &lazy.ty {
                 if !self.check_type(&value, &ty.name, &scope)? {
                     return Err(
@@ -281,6 +290,7 @@ impl Interp {
             Ok(value)
         })();
         self.current_module = saved;
+        self.current_text = saved_text;
         lazy.evaluating.set(false);
         let value = result?;
         module.resolve_lazy(name, value.clone());
@@ -312,29 +322,54 @@ impl Interp {
             env: env.clone(),
             module: module.clone(),
             kind,
+            text: module.path.clone(),
         })
     }
 
-    fn locate(&self, mut e: Error, module: &str) -> Error {
+    /// Attribute an error to `module` when its module is not known yet, and
+    /// resolve its position in `text`: the source its span refers to.
+    fn locate(&self, mut e: Error, module: &str, text: &str) -> Error {
         if e.module.is_none() {
             e.module = Some(module.to_string());
         }
+        if e.position.is_none() {
+            if let Some(span) = e.span {
+                e.position = self.position(text, span);
+            }
+        }
         e
+    }
+
+    /// The start of a span in a loaded source, as a line and column.
+    fn position(&self, text: &str, span: Span) -> Option<Box<SourcePos>> {
+        let line_col = self.sources.get(text)?.line_col(span.start);
+        Some(Box::new(SourcePos {
+            module: text.to_string(),
+            line: line_col.line,
+            column: line_col.col,
+            span,
+        }))
     }
 
     // ------------------------------------------------------------------
     // Public evaluation entry points
     // ------------------------------------------------------------------
 
-    /// Evaluate an expression in the top-level scope of a loaded module.
+    /// Evaluate an expression in the top-level scope of a loaded module. An
+    /// error raised in the expression itself is positioned in its own text,
+    /// reported as `<expr <module>>`.
     pub fn eval_in(&mut self, module: &Rc<ModuleEnv>, src: &str) -> EvalResult<Value> {
         let expr = fs_syntax::parse_expr(src)
             .map_err(|e| Error::new(ErrorKind::Load(e.render("<expr>", src).to_string())))?;
+        let text = format!("<expr {}>", module.path);
+        self.sources.insert(text.clone(), LineIndex::new(src));
         let scope = Env::module_scope(module.clone());
         let saved = self.current_module.replace(module.clone());
+        let saved_text = self.current_text.replace(text.clone());
         let r = self.eval(&expr, &scope);
         self.current_module = saved;
-        r
+        self.current_text = saved_text;
+        r.map_err(|e| self.locate(e, &module.path, &text))
     }
 
     /// Call a function value with arguments.
@@ -429,16 +464,46 @@ impl Interp {
             scope.declare(&p.name.name, a, false);
         }
         self.call_stack.push(format!("{name}@{}", ov.module.path));
+        // Spans in the body refer to the text the function was parsed from;
+        // once it returns they are the caller's again, for the call site.
         let saved = self.current_module.replace(ov.module.clone());
+        let saved_text = self.current_text.replace(ov.text.clone());
         let result = self.run_body(name, ov, &scope);
         self.current_module = saved;
+        self.current_text = saved_text;
         self.call_stack.pop();
         result.map_err(|mut e| {
+            // An error that has no span yet was raised before the body ran
+            // (binding the arguments): its position is the call site, in the
+            // caller's text, and it belongs to the caller.
+            let raised_in_body = e.span.is_some();
             if let Some(s) = span {
                 e = e.at(s);
             }
-            if e.trace.len() < 32 {
-                e.trace.push(format!("{name}@{}", ov.module.path));
+            if e.module.is_none() {
+                let caller = self.current_module.as_ref().filter(|_| !raised_in_body);
+                e.module = Some(caller.map_or(&ov.module.path, |m| &m.path).clone());
+            }
+            if e.position.is_none() {
+                let text = if raised_in_body {
+                    Some(ov.text.clone())
+                } else {
+                    self.current_text.clone()
+                };
+                if let (Some(text), Some(span)) = (text, e.span) {
+                    e.position = self.position(&text, span);
+                }
+            }
+            if e.call_stack.len() < MAX_STACK_FRAMES {
+                let call = span.and_then(|span| {
+                    let text = self.current_text.as_deref()?;
+                    self.position(text, span)
+                });
+                e.call_stack.push(StackFrame {
+                    function: name.to_string(),
+                    module: ov.module.path.clone(),
+                    call,
+                });
             }
             e
         })
@@ -512,10 +577,19 @@ impl Interp {
         {
             return r.map_err(|e| e.at(span));
         }
-        // Detach the kernel so it can call back into the interpreter.
-        let mut kernel = std::mem::replace(&mut self.kernel, Box::new(DetachedKernel));
-        let result = kernel.builtin(name, &args, self);
-        self.kernel = kernel;
+        // The kernel may call back into the interpreter, and so reach this
+        // dispatch again before returning; the depth bound keeps a re-entrant
+        // loop from exhausting the stack.
+        if self.kernel_depth >= self.max_kernel_depth {
+            return Err(Error::runtime(format!(
+                "kernel re-entrancy depth exceeded ({}) at `{name}`",
+                self.max_kernel_depth
+            ))
+            .at(span));
+        }
+        self.kernel_depth += 1;
+        let result = self.kernel.clone().builtin(name, &args, self);
+        self.kernel_depth -= 1;
         match result {
             BuiltinResult::Value(v) => Ok(v),
             BuiltinResult::NotHandled => Err(Error::unimplemented(name).at(span)),
@@ -633,6 +707,10 @@ impl Interp {
                 env: env.clone(),
                 module: env.module.clone(),
                 kind,
+                text: self
+                    .current_text
+                    .clone()
+                    .unwrap_or_else(|| env.module.path.clone()),
             })],
         }))
     }

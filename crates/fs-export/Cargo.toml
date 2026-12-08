@@ -1,0 +1,12 @@
+[package]
+name = "fs-export"
+description = "STEP AP242, STL, glTF/GLB, and report.json exporters for FS2CAD"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+smlib = { path = "../smlib" }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -4,7 +4,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::error::{Error, EvalResult};
-use crate::value::Value;
+use crate::value::{Map, Value};
+use std::cmp::Ordering;
 
 type M = Vec<Vec<f64>>;
 
@@ -35,6 +36,14 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
             arg_matrix(args, 0).and_then(|m| determinant(&m).map(Value::Number))
         }
         "@matrixInverse" => arg_matrix(args, 0).and_then(|m| inverse(&m).map(from_matrix)),
+        "@matrixSvd" => arg_matrix(args, 0).map(|m| {
+            let (u, s, v) = svd(&m);
+            let mut out = Map::new();
+            out.insert(Value::from("u"), from_matrix(u));
+            out.insert(Value::from("s"), from_matrix(s));
+            out.insert(Value::from("v"), from_matrix(v));
+            Value::map(out)
+        }),
         "@matrixRotation3d" => rotation3d(args),
         _ => return None,
     };
@@ -255,4 +264,235 @@ fn rotation3d(args: &[Value]) -> EvalResult<Value> {
         vec![t * x * y + s * z, t * y * y + c, t * y * z - s * x],
         vec![t * x * z - s * y, t * y * z + s * x, t * z * z + c],
     ]))
+}
+
+// ---------------------------------------------------------------------------
+// Singular value decomposition
+// ---------------------------------------------------------------------------
+
+/// Jacobi sweeps before giving up; a few usually suffice.
+const SVD_SWEEPS: usize = 60;
+/// Columns whose inner product is this small relative to their norms are
+/// treated as orthogonal.
+const SVD_ORTHOGONAL: f64 = 1e-15;
+/// A singular value this small relative to the largest one has no usable
+/// singular vector and is completed instead.
+const SVD_ZERO: f64 = 1e-14;
+
+type Columns = Vec<Vec<f64>>;
+/// Columns of singular vectors, `None` where there is none yet.
+type MaybeColumns = Vec<Option<Vec<f64>>>;
+
+fn identity(n: usize) -> M {
+    (0..n)
+        .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
+        .collect()
+}
+
+fn column_norm(m: &M, j: usize) -> f64 {
+    m.iter().map(|r| r[j] * r[j]).sum::<f64>().sqrt()
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// `@matrixSvd(m)`: `m == u * s * transpose(v)` with `u` n×n, `s` n×p diagonal
+/// and `v` p×p for an n×p `m` (`matrix.fs`). Singular values descend, the
+/// smallest last, which is the order the std relies on (`editCurve.fs`).
+///
+/// A pair of singular vectors is determined only up to a shared sign. Signs
+/// are fixed so that the largest-magnitude entry of each column of `u` is
+/// positive. For a square symmetric `m`, `u` further equals `v` up to sign
+/// (its left and right singular vectors are the same), and for 2×2 `u` is made
+/// symmetric: `editCurve.fs` takes row 1 of `u` for such a matrix and wants
+/// the eigenvector of its smallest eigenvalue, which is then column 1 too.
+fn svd(m: &M) -> (M, M, M) {
+    let n = m.len();
+    let p = m.first().map_or(0, |r| r.len());
+    // Work on the transpose when there are more columns than rows, so that
+    // the columns to orthogonalise are the short ones.
+    let flipped = p > n;
+    let (rows, cols) = if flipped { (p, n) } else { (n, p) };
+    let entry = |i: usize, j: usize| if flipped { m[j][i] } else { m[i][j] };
+    let mut b: M = (0..rows)
+        .map(|i| (0..cols).map(|j| entry(i, j)).collect())
+        .collect();
+    // `v` accumulates the rotations, so that `b == (m or mᵀ) * v`.
+    let mut v: M = identity(cols);
+
+    // One-sided Jacobi: rotate column pairs of `b` until they are all orthogonal.
+    for _ in 0..SVD_SWEEPS {
+        let mut rotated = false;
+        for second in 1..cols {
+            for first in 0..second {
+                let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
+                for i in 0..rows {
+                    let (x, y) = (b[i][first], b[i][second]);
+                    alpha += x * x;
+                    beta += y * y;
+                    gamma += x * y;
+                }
+                // Already orthogonal. (A NaN is never greater, so it never rotates.)
+                if gamma
+                    .abs()
+                    .partial_cmp(&(SVD_ORTHOGONAL * (alpha * beta).sqrt()))
+                    != Some(Ordering::Greater)
+                {
+                    continue;
+                }
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+                if s == 0.0 {
+                    continue;
+                }
+                rotated = true;
+                for i in 0..rows {
+                    let (x, y) = (b[i][first], b[i][second]);
+                    b[i][first] = c * x - s * y;
+                    b[i][second] = s * x + c * y;
+                }
+                for i in 0..cols {
+                    let (x, y) = (v[i][first], v[i][second]);
+                    v[i][first] = c * x - s * y;
+                    v[i][second] = s * x + c * y;
+                }
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+
+    // Singular values, largest first. Column `j` of `b` is its singular value
+    // times a left singular vector of `m` (a right one if `flipped`).
+    let mut order: Vec<(f64, usize)> = (0..cols).map(|j| (column_norm(&b, j), j)).collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let largest = order.first().map_or(0.0, |(s, _)| *s);
+    let mut sigma = Vec::with_capacity(cols);
+    let mut thin: Vec<Option<Vec<f64>>> = Vec::with_capacity(cols);
+    let mut turned: Columns = Vec::with_capacity(cols);
+    for (s, j) in order {
+        sigma.push(s);
+        thin.push((s > largest * SVD_ZERO).then(|| (0..rows).map(|i| b[i][j] / s).collect()));
+        turned.push((0..cols).map(|i| v[i][j]).collect());
+    }
+    // Left and right singular vectors as columns, `None` where there is none.
+    let (mut left, mut right): (MaybeColumns, MaybeColumns) = if flipped {
+        (turned.into_iter().map(Some).collect(), thin)
+    } else {
+        (thin, turned.into_iter().map(Some).collect())
+    };
+
+    let symmetric = n == p && (0..n).all(|i| (0..p).all(|j| m[i][j] == m[j][i]));
+    if symmetric {
+        // A symmetric matrix has the same left and right singular vectors.
+        for (l, r) in left.iter_mut().zip(right.iter()) {
+            let sign = l
+                .as_ref()
+                .and_then(|l| r.as_ref().map(|r| dot(l, r).signum()))
+                .unwrap_or(1.0);
+            *l = r.as_ref().map(|r| r.iter().map(|x| sign * x).collect());
+        }
+    }
+    for (l, r) in left.iter_mut().zip(right.iter_mut()) {
+        match (l.as_mut(), r.as_mut()) {
+            (Some(l), Some(r)) => make_lead_positive(l, Some(r)),
+            (Some(l), None) => make_lead_positive(l, None),
+            (None, Some(r)) => make_lead_positive(r, None),
+            (None, None) => {}
+        }
+    }
+    if symmetric && n == 2 {
+        // Of the sign choices, take the one with the smaller |trace|: for a
+        // symmetric 2×2 that is the one with a symmetric `u`.
+        let (u00, u11) = (left[0].as_ref().unwrap()[0], left[1].as_ref().unwrap()[1]);
+        if (u00 + u11).abs() > (u00 - u11).abs() {
+            for x in left[1].as_mut().unwrap() {
+                *x = -*x;
+            }
+            for x in right[1].as_mut().unwrap() {
+                *x = -*x;
+            }
+        }
+    }
+
+    let finish = |cols: Vec<Option<Vec<f64>>>, dim| -> M {
+        // Missing vectors (zero singular values) come last, so dropping them
+        // and completing keeps each vector with its singular value.
+        let mut cols: Columns = cols.into_iter().flatten().collect();
+        complete_orthonormal(&mut cols, dim, dim);
+        (0..dim)
+            .map(|r| cols.iter().map(|c| c[r]).collect())
+            .collect()
+    };
+    let u = finish(left, n);
+    let v = finish(right, p);
+    let s = (0..n)
+        .map(|i| {
+            (0..p)
+                .map(|j| {
+                    if i == j {
+                        sigma.get(i).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    (u, s, v)
+}
+
+/// Flip the signs of `a` (and of its partner `b`, given) so that the first
+/// largest-magnitude entry of `a` is positive.
+fn make_lead_positive(a: &mut [f64], b: Option<&mut [f64]>) {
+    if a.is_empty() {
+        return;
+    }
+    let mut lead = 0;
+    for i in 1..a.len() {
+        if a[i].abs() > a[lead].abs() {
+            lead = i;
+        }
+    }
+    if a[lead] < 0.0 {
+        a.iter_mut().for_each(|x| *x = -*x);
+        if let Some(b) = b {
+            b.iter_mut().for_each(|x| *x = -*x);
+        }
+    }
+}
+
+/// Extend `cols` — orthonormal vectors of length `dim` — to `count` vectors,
+/// at each step taking the canonical basis vector most orthogonal to those
+/// already there.
+fn complete_orthonormal(cols: &mut Columns, dim: usize, count: usize) {
+    while cols.len() < count {
+        let (mut best_norm, mut best) = (0.0, vec![0.0; dim]);
+        for j in 0..dim {
+            let mut cand = vec![0.0; dim];
+            cand[j] = 1.0;
+            // Projected out twice: once is not always enough.
+            for _ in 0..2 {
+                for c in cols.iter() {
+                    let d = dot(c, &cand);
+                    for i in 0..dim {
+                        cand[i] -= d * c[i];
+                    }
+                }
+            }
+            let norm = cand.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if norm > best_norm {
+                best_norm = norm;
+                best = cand;
+            }
+        }
+        if best_norm > 0.0 {
+            best.iter_mut().for_each(|x| *x /= best_norm);
+        }
+        cols.push(best);
+    }
 }

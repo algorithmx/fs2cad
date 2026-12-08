@@ -17,13 +17,20 @@
 
 pub mod env;
 pub mod error;
+pub mod ids;
 pub mod interp;
 pub mod intrinsics;
 pub mod kernel;
+pub mod loader;
 pub mod matrix;
 pub mod value;
+pub mod version;
 
-pub use error::{Error, ErrorKind, EvalResult};
-pub use interp::{DirLoader, Interp, MemoryLoader, ModuleLoader};
-pub use kernel::{BuiltinResult, Host, Kernel, StubKernel};
-pub use value::{NativeValue, Value};
+pub use error::{Error, ErrorKind, EvalResult, SourcePos, StackFrame, MAX_STACK_FRAMES};
+pub use interp::Interp;
+pub use kernel::{BuiltinResult, Host, Kernel, StubContext, StubKernel};
+pub use loader::{
+    classify_import, DirLoader, ImportError, ImportMapLoader, ImportRef, ImportTarget,
+    MemoryLoader, ModuleLoader, ResolvedModule, StudioSource,
+};
+pub use value::{map_insert, NativeValue, Value};

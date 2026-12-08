@@ -1,0 +1,9 @@
+[package]
+name = "smlib-sys"
+description = "Raw FFI bindings and standalone C++17 extern C shim over NVIDIA SMLib and SM_API (no OpenUSD)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

@@ -1,0 +1,15 @@
+[package]
+name = "fs-kernel"
+description = "Headless Part Studio runtime implementing fs_interp::Kernel on SMLib"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fs-syntax = { path = "../fs-syntax" }
+fs-interp = { path = "../fs-interp" }
+smlib = { path = "../smlib" }
+indexmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

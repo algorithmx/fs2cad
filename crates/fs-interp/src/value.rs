@@ -15,6 +15,7 @@ use fs_syntax::ast::FunctionSig;
 use indexmap::IndexMap;
 use std::any::Any;
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -102,6 +103,9 @@ pub struct Overload {
     pub env: Rc<Env>,
     pub module: Rc<ModuleEnv>,
     pub kind: FnKind,
+    /// Loaded source the body's spans refer to: the module's path, or
+    /// `<expr module>` for a lambda written in evaluated text.
+    pub text: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +128,10 @@ impl Value {
     pub fn array(items: Vec<Value>) -> Value {
         Value::Array(Rc::new(items))
     }
-    pub fn map(m: Map) -> Value {
+    /// A map value. Entries are kept in FeatureScript key order, the order
+    /// `for .. in`, `@keys` and `@values` see (see [`map_insert`]).
+    pub fn map(mut m: Map) -> Value {
+        m.sort_by(|a, _, b, _| a.cmp(b));
         Value::Map(Rc::new(m))
     }
     pub fn empty_map() -> Value {
@@ -166,6 +173,19 @@ impl Value {
         tags.into_iter()
             .rev()
             .fold(inner, |acc, t| Value::Tagged(t, Rc::new(acc)))
+    }
+
+    /// A function or lambda expression bound to a name takes that name, which
+    /// stack frames and error messages report (`export const opPoint = function ...`).
+    pub fn set_function_name(&mut self, name: &str) {
+        if let Value::Function(f) = self {
+            if matches!(f.name.as_str(), "<function>" | "<lambda>") {
+                *self = Value::Function(Rc::new(Function {
+                    name: name.to_string(),
+                    overloads: f.overloads.clone(),
+                }));
+            }
+        }
     }
 
     pub fn is_undefined(&self) -> bool {
@@ -253,6 +273,132 @@ impl Value {
     pub fn to_fs_string(&self) -> String {
         format!("{self}")
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ordering (map iteration order)
+// ---------------------------------------------------------------------------
+//
+// FeatureScript has a total order on values, and a map iterates in that key
+// order (Onshape, "Equality and ordering"): `keys({ "a" : 1, "c" : 2, "b" : 3 })`
+// is `["a", "b", "c"]`. Values sort by basic type first (undefined, boolean,
+// number, string, array, map, box, builtin, function), then by value; the
+// members of an enum order as declared. Onshape orders builtin values by
+// creation; having no creation sequence to go on, this order puts enum
+// values, enum types, type references and kernel handles in that sequence.
+//
+// Two deviations, both consequences of this interpreter's tag-blind `==`
+// (which the order must agree with, or a map could hold two "equal" keys):
+// type tags do not take part (`1` and `1 as Meter` are one key here, where
+// Onshape keeps two), and box, function and kernel handles sort by address.
+// Only a map keyed by such handles iterates unstably between runs.
+
+/// Position of a value in the FeatureScript type order.
+fn rank(v: &Value) -> u8 {
+    use Value::*;
+    match v {
+        Undefined => 0,
+        Bool(_) => 1,
+        Number(_) => 2,
+        Str(_) => 3,
+        Array(_) => 4,
+        Map(_) => 5,
+        Box(_) => 6,
+        // Enum values, enum and type references and kernel handles are all
+        // Onshape `builtin` values.
+        Enum(_) => 7,
+        EnumType(_) => 8,
+        Type(_) => 9,
+        Native(_) => 10,
+        Function(_) => 11,
+        Tagged(..) => unreachable!(),
+    }
+}
+
+/// Numbers by value, with `-0` equal to `0`; NaN sorts above everything and
+/// among itself by bit pattern, so the order is total.
+fn number_cmp(a: f64, b: f64) -> Ordering {
+    if a == b {
+        Ordering::Equal
+    } else {
+        a.total_cmp(&b)
+    }
+}
+
+fn address_cmp<T: ?Sized>(a: &Rc<T>, b: &Rc<T>) -> Ordering {
+    (Rc::as_ptr(a) as *const u8 as usize).cmp(&(Rc::as_ptr(b) as *const u8 as usize))
+}
+
+/// Named things declared in a module (an enum, a type): by module, then name.
+/// Two of the same name compare by address, which keeps the order total.
+fn declared_cmp(module: &str, name: &str, other_module: &str, other_name: &str) -> Ordering {
+    (module, name).cmp(&(other_module, other_name))
+}
+
+/// Maps as arrays of `[key, value]` arrays sorted by key. Both operands are in
+/// key order, so entries line up.
+fn map_cmp(a: &Map, b: &Map) -> Ordering {
+    a.len().cmp(&b.len()).then_with(|| {
+        a.iter()
+            .zip(b.iter())
+            .map(|((k1, v1), (k2, v2))| k1.cmp(k2).then_with(|| v1.cmp(v2)))
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+    })
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        use Value::*;
+        let (a, b) = (self.untagged(), other.untagged());
+        if a == b {
+            return Ordering::Equal;
+        }
+        rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
+            (Bool(x), Bool(y)) => x.cmp(y),
+            (Number(x), Number(y)) => number_cmp(*x, *y),
+            (Str(x), Str(y)) => x.cmp(y),
+            // Arrays by length first, then by the first unequal element.
+            (Array(x), Array(y)) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+            (Map(x), Map(y)) => map_cmp(x, y),
+            (Box(x), Box(y)) => address_cmp(x, y),
+            (Function(x), Function(y)) => address_cmp(x, y),
+            (Enum(x), Enum(y)) => match Rc::ptr_eq(&x.def, &y.def) {
+                true => x.index.cmp(&y.index),
+                false => declared_cmp(&x.def.module, &x.def.name, &y.def.module, &y.def.name)
+                    .then_with(|| address_cmp(&x.def, &y.def)),
+            },
+            (EnumType(x), EnumType(y)) => {
+                declared_cmp(&x.module, &x.name, &y.module, &y.name).then_with(|| address_cmp(x, y))
+            }
+            (Type(x), Type(y)) => {
+                declared_cmp(&x.module, &x.name, &y.module, &y.name).then_with(|| address_cmp(x, y))
+            }
+            (Native(x), Native(y)) => address_cmp(x, y),
+            _ => unreachable!("values of different ranks compare by rank"),
+        })
+    }
+}
+
+/// Insert into a map, keeping it in key order. Assigning to an existing key
+/// replaces the value in place.
+///
+/// Every FeatureScript-visible map must be built through this or
+/// [`Value::map`]; an [`IndexMap`] filled with plain `insert` iterates in
+/// insertion order, which is not what FeatureScript does.
+pub fn map_insert(m: &mut Map, key: Value, value: Value) {
+    if let Some(i) = m.get_index_of(&key) {
+        m[i] = value;
+        return;
+    }
+    let at = m.partition_point(|k, _| k.cmp(&key) == Ordering::Less);
+    m.shift_insert(at, key, value);
 }
 
 // ---------------------------------------------------------------------------

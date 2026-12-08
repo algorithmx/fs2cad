@@ -1,0 +1,16 @@
+[package]
+name = "fs-driver"
+description = "Headless batch driver: fs-oneshot/1 JSON loader, selector compiler, config matrix, worker runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fs-syntax = { path = "../fs-syntax" }
+fs-interp = { path = "../fs-interp" }
+fs-kernel = { path = "../fs-kernel" }
+fs-export = { path = "../fs-export" }
+indexmap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

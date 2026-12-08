@@ -18,6 +18,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "877a4ace8713b0bcf2a4e7eec82529c029f1d0619886d18145fea96c3ffe5c0f"
 
 [[package]]
+name = "fs-driver"
+version = "0.1.0"
+dependencies = [
+ "fs-export",
+ "fs-interp",
+ "fs-kernel",
+ "fs-syntax",
+ "indexmap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fs-export"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smlib",
+]
+
+[[package]]
 name = "fs-interp"
 version = "0.1.0"
 dependencies = [
@@ -28,9 +50,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs-kernel"
+version = "0.1.0"
+dependencies = [
+ "fs-interp",
+ "fs-syntax",
+ "indexmap",
+ "serde",
+ "serde_json",
+ "smlib",
+]
+
+[[package]]
 name = "fs-syntax"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "fs-verify"
+version = "0.1.0"
+dependencies = [
+ "fs-export",
  "serde",
  "serde_json",
 ]
@@ -161,6 +204,17 @@ dependencies = [
  "serde_core",
  "zmij",
 ]
+
+[[package]]
+name = "smlib"
+version = "0.1.0"
+dependencies = [
+ "smlib-sys",
+]
+
+[[package]]
+name = "smlib-sys"
+version = "0.1.0"
 
 [[package]]
 name = "syn"

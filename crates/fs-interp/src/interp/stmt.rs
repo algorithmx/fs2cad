@@ -127,10 +127,11 @@ impl Interp {
     }
 
     fn declare(&mut self, v: &VarDecl, env: &Rc<Env>, is_const: bool) -> FlowResult<()> {
-        let value = match &v.init {
+        let mut value = match &v.init {
             Some(e) => self.eval(e, env)?,
             None => Value::Undefined,
         };
+        value.set_function_name(&v.name.name);
         if let Some(ty) = &v.ty {
             if !self.check_type(&value, &ty.name, env)? {
                 return Err(Error::type_error(format!(

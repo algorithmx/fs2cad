@@ -1,0 +1,10 @@
+[package]
+name = "smlib"
+description = "Safe Rust RAII wrappers over smlib-sys (SmBrep, MassProperties, attributes, tessellation)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+smlib-sys = { path = "../smlib-sys" }

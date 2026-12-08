@@ -494,7 +494,7 @@ impl Interp {
         let result = self
             .call_overloads(name, &binary, args, None)
             .map_err(|e| match e.kind {
-                crate::error::ErrorKind::Type(_) if e.trace.is_empty() => {
+                crate::error::ErrorKind::Type(_) if e.call_stack.is_empty() => {
                     Error::type_error(format!(
                         "`{}` is not defined for {} and {}",
                         op.symbol(),
@@ -525,7 +525,7 @@ fn set_key(container: Value, key: Value, value: Value) -> EvalResult<Value> {
             if value.is_undefined() {
                 Rc::make_mut(&mut m).shift_remove(&key);
             } else {
-                Rc::make_mut(&mut m).insert(key, value);
+                crate::value::map_insert(Rc::make_mut(&mut m), key, value);
             }
             Ok(tags.retag(Value::Map(m)))
         }
