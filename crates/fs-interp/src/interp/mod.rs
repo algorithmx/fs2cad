@@ -518,17 +518,33 @@ impl Interp {
                 );
             }
         }
-        match ov.kind {
-            FnKind::Predicate => Ok(Value::Bool(self.check_block(&ov.sig.body, scope)?)),
+        let value = match ov.kind {
+            FnKind::Predicate => Value::Bool(self.check_block(&ov.sig.body, scope)?),
             FnKind::Function | FnKind::Lambda => match self.exec_block(&ov.sig.body, scope) {
-                Ok(()) => Ok(Value::Undefined),
-                Err(Flow::Return(v)) => Ok(v),
-                Err(Flow::Error(e)) => Err(e),
+                Ok(()) => Value::Undefined,
+                Err(Flow::Return(v)) => v,
+                Err(Flow::Error(e)) => return Err(e),
                 Err(Flow::Break) | Err(Flow::Continue) => {
-                    Err(Error::runtime("`break`/`continue` outside of a loop"))
+                    return Err(Error::runtime("`break`/`continue` outside of a loop"));
                 }
             },
+        };
+        let Some(returns) = &ov.sig.returns else {
+            return Ok(value);
+        };
+        if BUILTIN_TYPES.contains(&returns.name.as_str()) {
+            if value.type_name() == returns.name {
+                return Ok(value);
+            }
+            return Err(Error::type_error(format!(
+                "return value of `{name}` is {}, not declared `{}`",
+                value.type_name(),
+                returns.name
+            ))
+            .at(returns.span));
         }
+        self.cast(value, &returns.name, &ov.env)
+            .map_err(|e| e.at(returns.span))
     }
 
     /// Run a predicate or precondition block: every expression statement
