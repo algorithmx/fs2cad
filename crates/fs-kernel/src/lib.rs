@@ -25,6 +25,7 @@
 //! `try` cannot swallow. It is counted in [`CadKernel::unhandled`].
 
 pub mod context;
+pub mod errors;
 mod eval;
 pub mod naming;
 mod num;
@@ -35,8 +36,9 @@ pub mod stubs;
 pub mod topology;
 
 pub use context::{
-    BodyId, BodyKind, BodyOptions, Boolean, CadContext, EntityRef, FaceMeasures, FeatureRecord,
-    FeatureStatus, NewBody, PlaneFrame, Region, SketchOrigin, StatusType,
+    BodyId, BodyKind, BodyOptions, Boolean, CadContext, DiagnosticReport, EntityRef, FaceMeasures,
+    FeatureDiagnostics, FeatureRecord, FeatureStatus, NewBody, PlaneFrame, Region,
+    ResolvedErrorEntity, SketchOrigin, StatusType,
 };
 pub use naming::{
     CreationIndex, CreationOrigin, CreationRecord, EntityKind, EntityTag, Id, TagAllocator,
@@ -81,6 +83,8 @@ pub struct CadKernel {
     pub unhandled: RefCell<BTreeMap<String, u64>>,
     /// Stubs ([`stubs`]) an answer rested on, with how often each was used.
     stubs_used: RefCell<BTreeMap<String, u64>>,
+    /// Messages logged by `@report`, in call order.
+    reports: RefCell<Vec<DiagnosticReport>>,
 }
 
 impl Default for CadKernel {
@@ -90,6 +94,7 @@ impl Default for CadKernel {
             default_version: STD_VERSION,
             unhandled: RefCell::new(BTreeMap::new()),
             stubs_used: RefCell::new(BTreeMap::new()),
+            reports: RefCell::new(Vec::new()),
         }
     }
 }
@@ -125,6 +130,38 @@ impl CadKernel {
             .collect()
     }
 
+    /// Messages logged by `@report`, in deterministic call order.
+    pub fn reports(&self) -> Vec<DiagnosticReport> {
+        self.reports.borrow().clone()
+    }
+
+    /// Every feature's diagnostics, accounting for stubs used to resolve them.
+    pub fn feature_diagnostics(
+        &self,
+        context: &CadContext,
+    ) -> Result<Vec<FeatureDiagnostics>, fs_interp::Error> {
+        let diagnostics = context.feature_diagnostics()?;
+        for diagnostic in &diagnostics {
+            for stub in &diagnostic.error_entity_stubs {
+                self.note_stub(stub);
+            }
+        }
+        Ok(diagnostics)
+    }
+
+    fn report(&self, args: &[Value]) -> BuiltinResult {
+        let Some(message) = args.first().and_then(Value::as_str) else {
+            return BuiltinResult::Error("@report expects a message string".into());
+        };
+        let mut reports = self.reports.borrow_mut();
+        let sequence = u64::try_from(reports.len()).unwrap_or(u64::MAX);
+        reports.push(DiagnosticReport {
+            sequence,
+            message: message.to_string(),
+        });
+        BuiltinResult::Value(Value::Undefined)
+    }
+
     /// Run a query resolver over `context`. Each stub its answer rests on is
     /// counted in [`CadKernel::stubs_used`].
     pub(crate) fn with_resolver<T>(
@@ -142,7 +179,7 @@ impl CadKernel {
         outcome
     }
 
-    fn note_stub(&self, name: &'static str) {
+    fn note_stub(&self, name: &str) {
         let mut used = self.stubs_used.borrow_mut();
         let count = used.entry(name.to_string()).or_default();
         *count = count.saturating_add(1);
@@ -254,6 +291,14 @@ impl CadKernel {
         let definition = args.get(2);
         let member = |key: &str| definition.and_then(|value| value.get(&Value::from(key)));
         match name {
+            "@clearFeatureStatus" => {
+                self.note_stub("@clearFeatureStatus");
+                let with_display_data = member("withDisplayData")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(true);
+                context.clear_feature_status(&id, with_display_data);
+                BuiltinResult::Value(Value::Undefined)
+            }
             "@functionGetFeatureStatus" => {
                 let record = context.feature(&id).unwrap_or_default();
                 let name = match record.status().status_type {
@@ -323,11 +368,14 @@ impl CadKernel {
             return BuiltinResult::Error("expects a definition, a map".into());
         };
         let member = |key: &str| definition.get(&Value::from(key));
-        // An error is a runtime error, which the standard library's
-        // `defineFeature` catches, recording it and rolling the feature back.
-        let added = |body: Result<_, SmError>| match body {
+        // An error is catchable by `defineFeature`, which records its enum
+        // and rolls the feature back.
+        let added = |body: Result<_, SmError>, op, host: &mut dyn Host| match body {
             Ok(_) => BuiltinResult::Value(Value::Undefined),
-            Err(error) => BuiltinResult::Error(format!("SMLib could not build the body: {error}")),
+            Err(error) => {
+                let error = errors::map_sm_error(op, &error);
+                errors::throw_regen_error(&error, host)
+            }
         };
         match name {
             "@opPoint" => {
@@ -335,7 +383,11 @@ impl CadKernel {
                 let Some(point) = point else {
                     return BuiltinResult::Error("`point` must be a 3D vector of lengths".into());
                 };
-                added(context.add_body(id, None, NewBody::Point { position: point }))
+                added(
+                    context.add_body(id, None, NewBody::Point { position: point }),
+                    errors::OpKind::Point,
+                    host,
+                )
             }
             "@opSphere" => {
                 let (center, radius) = (
@@ -352,7 +404,7 @@ impl CadKernel {
                 }
                 let body = SmBrep::sphere(center, radius)
                     .and_then(|brep| context.add_body(id, None, NewBody::Brep(brep)));
-                added(body)
+                added(body, errors::OpKind::Sphere, host)
             }
             "@opPlane" => {
                 let plane = member("plane").and_then(|v| plane_frame(&v));
@@ -379,7 +431,7 @@ impl CadKernel {
                 };
                 let body = plane_sheet(plane, width, height)
                     .and_then(|body| context.add_body_with(id, options, NewBody::Brep(body)));
-                added(body)
+                added(body, errors::OpKind::Plane, host)
             }
             // Cannot be: `builtin` sends only the names above here.
             _ => BuiltinResult::NotHandled,
@@ -484,7 +536,9 @@ impl CadKernel {
             | "@functionReportFeatureStatus"
             | "@setErrorEntities"
             | "@setFeatureComputedParameter"
-            | "@recordQuery" => self.feature_record(name, args, host),
+            | "@recordQuery"
+            | "@clearFeatureStatus" => self.feature_record(name, args, host),
+            "@report" => self.report(args),
             "@opPoint" | "@opPlane" | "@opSphere" => self.operation(name, args, host),
             "@transientIdToString" => Self::transient_id_to_string(args),
             // A stub's answer; then what is drawn on a sketch, what changes

@@ -287,6 +287,16 @@ pub struct FeatureStatus {
 }
 
 impl FeatureStatus {
+    /// The reported `ErrorStringEnum` member's name, including one supplied
+    /// as a string by the standard library's low-level status interface.
+    pub fn error_enum(&self) -> Option<String> {
+        match self.error.as_ref()?.untagged() {
+            Value::Enum(member) => Some(member.name().to_string()),
+            Value::Str(name) => Some(name.to_string()),
+            _ => None,
+        }
+    }
+
     fn of(status: &Value) -> Self {
         let member = |name: &str| status.get(&Value::from(name));
         let names = |value: &Value| {
@@ -354,6 +364,40 @@ impl FeatureRecord {
         fs_interp::value::map_insert(&mut status, Value::from("statusType"), status_type);
         Value::map(status)
     }
+}
+
+/// One error entity resolved against the current context, with a small
+/// geometry summary suitable for a build report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedErrorEntity {
+    pub entity: EntityRef,
+    pub transient_id: crate::naming::TransientId,
+    pub body_kind: BodyKind,
+    /// Length, area, or volume according to the entity's dimension.
+    pub measure: Option<f64>,
+}
+
+/// A feature's complete report-facing diagnostic record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FeatureDiagnostics {
+    pub feature_id: Id,
+    pub status: FeatureStatus,
+    pub error_entities: Option<Value>,
+    pub resolved_error_entities: Vec<ResolvedErrorEntity>,
+    /// A query diagnostic that could not be evaluated, rather than an empty
+    /// result silently standing in for it.
+    pub error_entity_resolution: Option<String>,
+    /// Query stubs used during resolution, sorted by name with duplicates kept.
+    pub error_entity_stubs: Vec<String>,
+    pub computed_parameters: BTreeMap<String, Value>,
+    pub recorded_queries: BTreeMap<String, Value>,
+}
+
+/// One message logged by FeatureScript's `@report` builtin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticReport {
+    pub sequence: u64,
+    pub message: String,
 }
 
 /// A feature that is open: what it has changed so far, and how to undo it.
@@ -929,6 +973,92 @@ impl CadContext {
     /// The ids of every feature that was started or reported on.
     pub fn feature_ids(&self) -> Vec<Id> {
         self.state.borrow().features.keys().cloned().collect()
+    }
+
+    /// Resolve and summarize the query recorded by `@setErrorEntities` for
+    /// one feature. An unsupported query is an explicit error, never an empty
+    /// diagnostic result.
+    pub fn resolved_error_entities(
+        &self,
+        id: &[String],
+    ) -> Result<Vec<ResolvedErrorEntity>, fs_interp::Error> {
+        let mut on_stub = |_| {};
+        self.resolve_error_entities(id, &mut on_stub)
+    }
+
+    fn resolve_error_entities(
+        &self,
+        id: &[String],
+        on_stub: &mut dyn FnMut(&'static str),
+    ) -> Result<Vec<ResolvedErrorEntity>, fs_interp::Error> {
+        let Some(query) = self.feature(id).and_then(|record| record.error_entities) else {
+            return Ok(Vec::new());
+        };
+        let mut resolver = crate::query::Resolver::new(self, on_stub);
+        let entities = resolver.resolve(&query)?;
+        entities
+            .into_iter()
+            .map(|entity| {
+                let body_kind = self.body_kind(entity.body()).ok_or_else(|| {
+                    fs_interp::Error::type_error("an error entity's body is no longer present")
+                })?;
+                let transient_id = match entity {
+                    EntityRef::Body(body) => crate::naming::TransientId::of_body(body),
+                    EntityRef::Entity { kind, tag, .. } => {
+                        crate::naming::TransientId::of_entity(kind, tag)
+                    }
+                };
+                let measure = resolver.measure(entity);
+                Ok(ResolvedErrorEntity {
+                    entity,
+                    transient_id,
+                    body_kind,
+                    measure,
+                })
+            })
+            .collect()
+    }
+
+    /// Every feature's report-facing diagnostics, ordered by feature id.
+    pub fn feature_diagnostics(&self) -> Result<Vec<FeatureDiagnostics>, fs_interp::Error> {
+        self.feature_ids()
+            .into_iter()
+            .map(|feature_id| {
+                let record = self.feature(&feature_id).unwrap_or_default();
+                let error_entities = record.error_entities.clone();
+                let mut error_entity_stubs = Vec::new();
+                let resolution = {
+                    let mut on_stub = |stub: &'static str| {
+                        error_entity_stubs.push(stub.to_string());
+                    };
+                    self.resolve_error_entities(&feature_id, &mut on_stub)
+                };
+                error_entity_stubs.sort_unstable();
+                let (resolved_error_entities, error_entity_resolution) = match resolution {
+                    Ok(entities) => (entities, None),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                };
+                Ok(FeatureDiagnostics {
+                    feature_id,
+                    status: record.status(),
+                    error_entities,
+                    resolved_error_entities,
+                    error_entity_resolution,
+                    error_entity_stubs,
+                    computed_parameters: record.computed_parameters,
+                    recorded_queries: record.recorded_queries,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn clear_feature_status(&self, id: &Id, with_display_data: bool) {
+        let mut state = self.state.borrow_mut();
+        let record = state.features.entry(id.clone()).or_default();
+        record.status = None;
+        if with_display_data {
+            record.error_entities = None;
+        }
     }
 
     pub(crate) fn set_status(&self, id: &Id, status: Value) {
