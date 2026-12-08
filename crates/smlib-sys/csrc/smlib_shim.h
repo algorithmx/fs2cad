@@ -37,7 +37,9 @@ typedef enum SmShimSurfaceKind {
     SM_SURF_SPHERE   = 4,
     SM_SURF_TORUS    = 5,
     SM_SURF_BSPLINE  = 6,
-    SM_SURF_OTHER    = 7
+    SM_SURF_OTHER    = 7,
+    SM_SURF_EXTRUDED = 8,
+    SM_SURF_REVOLVED = 9
 } SmShimSurfaceKind;
 
 typedef enum SmShimCurveKind {

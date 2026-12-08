@@ -93,6 +93,8 @@ impl PartReport {
                 SurfaceKind::Sphere => "sphere",
                 SurfaceKind::Torus => "torus",
                 SurfaceKind::BSpline => "bspline",
+                SurfaceKind::Extruded => "extruded",
+                SurfaceKind::Revolved => "revolved",
                 SurfaceKind::Other => "other",
                 SurfaceKind::Unknown => "unknown",
             };

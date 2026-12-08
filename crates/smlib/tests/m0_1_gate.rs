@@ -143,10 +143,21 @@ fn m0_1_box_outward_normals() {
         let mut bx = SmBrep::box_solid([0.0, 0.0, 0.0], 10.0, 20.0, 30.0).unwrap();
         let snap = bx.inspect(true).unwrap();
         assert_eq!(snap.faces.len(), 6);
+        let box_center = [5.0, 10.0, 15.0];
         let mut normals = BTreeSet::new();
         for f in &snap.faces {
             let n = f.outward_normal();
-            // Round to nearest integer axis direction to verify exact outward sign.
+            let face_center: [f64; 3] =
+                std::array::from_fn(|i| 0.5 * (f.bbox.min[i] + f.bbox.max[i]));
+            let outward: [f64; 3] = std::array::from_fn(|i| face_center[i] - box_center[i]);
+            let dot: f64 = std::array::from_fn::<f64, 3, _>(|i| n[i] * outward[i])
+                .into_iter()
+                .sum();
+            assert!(
+                dot > 0.0,
+                "face {} normal {n:?} must point away from the box center: dot={dot}",
+                f.index
+            );
             let key = (rounded(n[0]), rounded(n[1]), rounded(n[2]));
             normals.insert(key);
         }
@@ -163,6 +174,79 @@ fn m0_1_box_outward_normals() {
         assert_eq!(
             normals, expected,
             "box outward normals must cover all 6 signed axes"
+        );
+    });
+}
+
+#[test]
+fn m0_4_cylinder_cap_normals_point_outward() {
+    with_kernel(|| {
+        let mut cyl = SmBrep::cylinder([1.0, 2.0, 3.0], 4.0, 7.0).unwrap();
+        let snap = cyl.inspect(false).unwrap();
+        let caps: Vec<_> = snap
+            .faces
+            .iter()
+            .filter(|f| f.surface_kind == SurfaceKind::Plane)
+            .collect();
+        assert_eq!(caps.len(), 2);
+        for f in caps {
+            let center_z = 0.5 * (f.bbox.min[2] + f.bbox.max[2]);
+            let expected_z = if center_z < 6.5 { -1.0 } else { 1.0 };
+            let n = f.outward_normal();
+            assert!(
+                n[2] * expected_z > 0.999_999,
+                "cap {} normal {n:?} must point along {expected_z} Z",
+                f.index
+            );
+        }
+        let side = snap
+            .faces
+            .iter()
+            .find(|f| f.surface_kind == SurfaceKind::Cylinder)
+            .unwrap();
+        assert!(
+            side.orientation_same,
+            "a lone cylinder's natural surface normal points out of the solid"
+        );
+    });
+}
+
+#[test]
+fn m0_4_box_minus_hole_normals_follow_material_side() {
+    with_kernel(|| {
+        let mut plate = SmBrep::box_solid([0.0, 0.0, 0.0], 10.0, 10.0, 10.0).unwrap();
+        let hole = SmBrep::cylinder([5.0, 5.0, -1.0], 2.0, 12.0).unwrap();
+        plate.boolean_difference(hole).unwrap();
+        let snap = plate.inspect(false).unwrap();
+        let box_center = [5.0, 5.0, 5.0];
+        let planes: Vec<_> = snap
+            .faces
+            .iter()
+            .filter(|f| f.surface_kind == SurfaceKind::Plane)
+            .collect();
+        assert_eq!(planes.len(), 6);
+        for f in planes {
+            let n = f.outward_normal();
+            let face_center: [f64; 3] =
+                std::array::from_fn(|i| 0.5 * (f.bbox.min[i] + f.bbox.max[i]));
+            let outward: [f64; 3] = std::array::from_fn(|i| face_center[i] - box_center[i]);
+            let dot: f64 = std::array::from_fn::<f64, 3, _>(|i| n[i] * outward[i])
+                .into_iter()
+                .sum();
+            assert!(
+                dot > 0.0,
+                "outer face {} normal {n:?} must point away from the box center: dot={dot}",
+                f.index
+            );
+        }
+        let inner = snap
+            .faces
+            .iter()
+            .find(|f| f.surface_kind == SurfaceKind::Cylinder)
+            .unwrap();
+        assert!(
+            !inner.orientation_same,
+            "the hole's natural cylinder normal points into the void, opposite the solid-outward side"
         );
     });
 }
@@ -204,6 +288,43 @@ fn m0_1_planar_face_loops_and_linear_sweep() {
         let expected_cyl_vol = 45.0 * PI;
         assert!(
             (swept_cyl.volume(1e-7).unwrap() - expected_cyl_vol).abs() / expected_cyl_vol < 1e-7
+        );
+    });
+}
+
+#[test]
+fn m0_4_linear_swept_arc_reports_extruded_surface() {
+    with_kernel(|| {
+        let profile = vec![
+            CurveInput::Line {
+                start: [-5.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            CurveInput::CircleArc {
+                center: [0.0, 0.0, 0.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+                radius: 5.0,
+                start_deg: 0.0,
+                end_deg: 180.0,
+            },
+        ];
+        let mut swept = SmBrep::linear_sweep(&profile, [0.0, 0.0, 1.0], 4.0, true).unwrap();
+        assert!(swept.is_manifold_solid().unwrap());
+        let snap = swept.inspect(false).unwrap();
+        let extruded: Vec<_> = snap
+            .faces
+            .iter()
+            .filter(|f| f.surface_kind == SurfaceKind::Extruded)
+            .collect();
+        assert_eq!(
+            extruded.len(),
+            1,
+            "the swept circular arc must produce one SmSurfOfExtrusion face: {:?}",
+            snap.faces
+                .iter()
+                .map(|f| f.surface_kind)
+                .collect::<Vec<_>>()
         );
     });
 }

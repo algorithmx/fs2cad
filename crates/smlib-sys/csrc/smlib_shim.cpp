@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Exception-safe C shim over NVIDIA SMLib and SM_API.
 
-#include "smlib_shim.h"
+#include "shim_internal.hpp"
 
 #include <SmApiBrep.h>
 #include <SmApiCurves.h>
@@ -161,6 +161,10 @@ void shim_error_callback(SmStatus error, const TCHAR* file_name, ULONG line_num,
     }
 }
 
+} // namespace
+
+namespace fs2cad::shim {
+
 void clear_error_state() {
     t_last_error.clear();
     t_error_trail.clear();
@@ -195,34 +199,22 @@ int32_t record_custom_error(int32_t code, const char* op, const std::string& det
     return code;
 }
 
-template <typename Fn>
-int32_t ffi_guard(const char* op, Fn&& fn) {
-    clear_error_state();
-    try {
-        return fn();
-    } catch (const std::exception& e) {
-        return record_custom_error(SM_SHIM_ERR_CPP_EXCEPTION, op,
-                                   std::string("C++ exception: ") + e.what());
-    } catch (...) {
-        return record_custom_error(SM_SHIM_ERR_CPP_EXCEPTION, op, "unknown C++ exception");
+void ensure_context_initialized() {
+    if (!s_initialized.load(std::memory_order_acquire)) {
+        SmApiCreateContext();
+        bool expected = false;
+        if (s_initialized.compare_exchange_strong(expected, true)) {
+            s_prev_error_cb = SmThreadLocalStorage::GetErrCallbackFunction();
+            smos_SetErrorCallback(shim_error_callback);
+        }
     }
 }
 
-inline SmBrep* to_brep(SmShimBrep* h) {
-    return reinterpret_cast<SmBrep*>(h);
-}
+} // namespace fs2cad::shim
 
-inline const SmBrep* to_brep(const SmShimBrep* h) {
-    return reinterpret_cast<const SmBrep*>(h);
-}
+using namespace fs2cad::shim;
 
-inline SmShimBrep* from_brep(SmBrep* b) {
-    return reinterpret_cast<SmShimBrep*>(b);
-}
-
-bool finite3(const double v[3]) {
-    return v != nullptr && std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]);
-}
+namespace {
 
 bool build_orthonormal_frame(
     const double origin[3],
@@ -245,23 +237,6 @@ bool build_orthonormal_frame(
     }
     const SmPoint3d org(origin[0], origin[1], origin[2]);
     return out_frame.SetCanonical(org, x, y) == SM_SUCCESS;
-}
-
-void ensure_context_initialized() {
-    if (!s_initialized.load(std::memory_order_acquire)) {
-        SmApiCreateContext();
-        bool expected = false;
-        if (s_initialized.compare_exchange_strong(expected, true)) {
-            s_prev_error_cb = SmThreadLocalStorage::GetErrCallbackFunction();
-            smos_SetErrorCallback(shim_error_callback);
-        }
-    }
-}
-
-void copy_vec3(const SmVector3d& v, double out[3]) {
-    out[0] = v.x;
-    out[1] = v.y;
-    out[2] = v.z;
 }
 
 SmVector3d unit_normal_or(const SmVector3d& v, const SmVector3d& fallback) {
@@ -371,6 +346,10 @@ void delete_curve_array(SmTArray<SmCurve*>& curves) {
     curves.ReSet();
 }
 
+} // namespace
+
+namespace fs2cad::shim {
+
 int32_t set_aobject_tag(SmAObject* obj, int64_t tag) {
     if (!obj) {
         return SM_SHIM_ERR_NULL_POINTER;
@@ -419,6 +398,10 @@ bool get_aobject_tag(const SmAObject* obj, int64_t* out_tag) {
     return false;
 }
 
+} // namespace fs2cad::shim
+
+namespace {
+
 int32_t run_boolean(
     SmShimBrep* target_h,
     SmShimBrep* tool_h,
@@ -465,6 +448,8 @@ uint32_t classify_surface_kind(const SmSurface* surf) {
     if (t == SmCone_TYPE)           return SM_SURF_CONE;
     if (t == SmSphere_TYPE)         return SM_SURF_SPHERE;
     if (t == SmTorus_TYPE)          return SM_SURF_TORUS;
+    if (t == SmSurfOfExtrusion_TYPE) return SM_SURF_EXTRUDED;
+    if (t == SmSurfOfRevolution_TYPE) return SM_SURF_REVOLVED;
     if (t == SmBSplineSurface_TYPE) return SM_SURF_BSPLINE;
     return SM_SURF_OTHER;
 }
@@ -1015,9 +1000,9 @@ int32_t sm_brep_inspect(SmShimBrep* brep, int32_t include_face_areas, SmShimTopo
                 const bool up_void = r_up ? (r_up->IsVoid() != 0) : true;
                 const bool dn_void = r_dn ? (r_dn->IsVoid() != 0) : true;
                 if (!up_void && dn_void) {
-                    fi.orientation_same = (fu_up->GetOrientation() == SM_OT_SAME) ? 1 : 0;
+                    fi.orientation_same = (fu_up->GetOrientation() == SM_OT_OPPOSITE) ? 1 : 0;
                 } else if (!dn_void && up_void) {
-                    fi.orientation_same = (fu_dn->GetOrientation() == SM_OT_SAME) ? 1 : 0;
+                    fi.orientation_same = (fu_dn->GetOrientation() == SM_OT_OPPOSITE) ? 1 : 0;
                 }
             }
 

@@ -159,16 +159,15 @@ fn face_is(view: &LogicalTopologyView, face: &LogicalEntity, geometry: &str) -> 
         SurfaceKind::Cone => Ok(geometry == "CONE"),
         SurfaceKind::Sphere => Ok(geometry == "SPHERE"),
         SurfaceKind::Torus => Ok(geometry == "TORUS"),
+        SurfaceKind::Extruded => Ok(geometry == "EXTRUDED"),
+        SurfaceKind::Revolved => Ok(geometry == "REVOLVED"),
         SurfaceKind::BSpline | SurfaceKind::Unknown => Ok(geometry == "OTHER_SURFACE"),
-        // SMLib files every other surface under one kind: one it swept,
-        // revolved, offset or blended. That it is none of the five above is
-        // certain; which of EXTRUDED, REVOLVED and OTHER_SURFACE it is, the
-        // shim does not say.
+        // Offset, blended and other non-analytic surfaces still share this fallback.
         SurfaceKind::Other if matches!(geometry, "PLANE" | "CYLINDER" | "CONE" | "SPHERE" | "TORUS") => {
             Ok(false)
         }
         SurfaceKind::Other => Err(Error::unimplemented(
-            "geometry type of a surface SMLib reports as of another kind: EXTRUDED, REVOLVED and OTHER_SURFACE are not told apart yet",
+            "geometry type OTHER_SURFACE of a non-analytic, non-extruded, non-revolved surface is not implemented yet",
         )),
     }
 }

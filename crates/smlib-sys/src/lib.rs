@@ -1,8 +1,9 @@
 //! `smlib-sys` — raw `extern "C"` FFI bindings to `SMLib` + `SM_API`.
 //!
-//! Stage `M0.1` compiles `usd-brep/source/SMLib/src/*.cpp`,
-//! `usd-brep/source/SM_API/src/*.cpp`, and `csrc/smlib_shim.cpp` standalone
-//! (C++17, `-ffp-contract=off`, no OpenUSD/Python/TBB).
+//! The build compiles `usd-brep/source/SMLib/src/*.cpp`,
+//! `usd-brep/source/SM_API/src/*.cpp`, `csrc/smlib_shim.cpp`, and every
+//! `csrc/shim_*.cpp` module standalone (C++17, `-ffp-contract=off`, no
+//! OpenUSD/Python/TBB).
 //!
 //! Safety invariants (see `AGENTS.md` §4):
 //! - Every `extern "C"` entrypoint catches all C++ exceptions (`try / catch (...)`).
@@ -37,6 +38,8 @@ pub const SM_SURF_SPHERE: u32 = 4;
 pub const SM_SURF_TORUS: u32 = 5;
 pub const SM_SURF_BSPLINE: u32 = 6;
 pub const SM_SURF_OTHER: u32 = 7;
+pub const SM_SURF_EXTRUDED: u32 = 8;
+pub const SM_SURF_REVOLVED: u32 = 9;
 
 pub const SM_CURVE_UNKNOWN: u32 = 0;
 pub const SM_CURVE_LINE: u32 = 1;

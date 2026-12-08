@@ -66,6 +66,42 @@ fn collect_cpp_files(dir: &Path) -> Result<Vec<PathBuf>, BuildError> {
     Ok(files)
 }
 
+fn collect_shim_cpp_files(dir: &Path) -> Result<Vec<PathBuf>, BuildError> {
+    let files = collect_cpp_files(dir)?
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name == "smlib_shim.cpp" || name.starts_with("shim_"))
+        })
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return Err(BuildError(format!(
+            "no smlib_shim.cpp or shim_*.cpp sources in {}",
+            dir.display()
+        )));
+    }
+    Ok(files)
+}
+
+fn emit_shim_rerun_if_changed(dir: &Path) -> Result<(), BuildError> {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| BuildError(format!("failed to read {}: {e}", dir.display())))?
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| {
+            p.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| matches!(ext, "h" | "hpp" | "cpp"))
+        })
+        .collect();
+    files.sort();
+    for path in files {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    Ok(())
+}
+
 fn run_checked(cmd: &mut Command, label: &str) -> Result<(), BuildError> {
     let status = cmd
         .status()
@@ -78,31 +114,42 @@ fn run_checked(cmd: &mut Command, label: &str) -> Result<(), BuildError> {
     Ok(())
 }
 
+struct CompileOptions<'a> {
+    includes: &'a [&'a Path],
+    system_includes: &'a [&'a Path],
+    force_rebuild: bool,
+}
+
 fn compile_parallel(
     cxx: &str,
     ar: &str,
     name: &str,
-    src_dir: &Path,
-    includes: &[&Path],
+    sources: &[PathBuf],
     base_flags: &[&str],
     out_dir: &Path,
+    options: CompileOptions<'_>,
 ) -> Result<(), BuildError> {
+    let CompileOptions {
+        includes,
+        system_includes,
+        force_rebuild,
+    } = options;
+
     let obj_dir = out_dir.join("objs").join(name);
     fs::create_dir_all(&obj_dir)
         .map_err(|e| BuildError(format!("create obj dir {}: {e}", obj_dir.display())))?;
     let archive = out_dir.join(format!("lib{name}.a"));
 
-    let cpps = collect_cpp_files(src_dir)?;
-    let mut all_objs = Vec::with_capacity(cpps.len());
+    let mut all_objs = Vec::with_capacity(sources.len());
     let mut to_compile = Vec::new();
 
-    for cpp in cpps {
+    for cpp in sources {
         let stem = cpp
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .ok_or_else(|| BuildError(format!("{} has no file name", cpp.display())))?;
         let obj = obj_dir.join(format!("{stem}.o"));
-        if is_newer(&cpp, &obj) {
+        if force_rebuild || is_newer(cpp, &obj) {
             to_compile.push((cpp, obj.clone()));
         }
         all_objs.push(obj);
@@ -135,6 +182,9 @@ fn compile_parallel(
                     cmd.args(base_flags);
                     for inc in includes {
                         cmd.arg("-I").arg(inc);
+                    }
+                    for inc in system_includes {
+                        cmd.arg("-isystem").arg(inc);
                     }
                     cmd.arg("-c").arg(cpp).arg("-o").arg(obj);
                     let out = cmd
@@ -179,8 +229,6 @@ fn main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=SMLIB_PREBUILT_DIR");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=AR");
-    println!("cargo:rerun-if-changed=csrc/smlib_shim.h");
-    println!("cargo:rerun-if-changed=csrc/smlib_shim.cpp");
 
     let manifest_dir = PathBuf::from(
         env::var_os("CARGO_MANIFEST_DIR")
@@ -239,53 +287,58 @@ fn main() -> Result<(), BuildError> {
     }
 
     if !using_prebuilt {
+        let smlib_cpps = collect_cpp_files(&smlib_cpp_dir)?;
         compile_parallel(
             &cxx,
             &ar,
             "SMLib",
-            &smlib_cpp_dir,
-            &[&smlib_inc],
+            &smlib_cpps,
             &upstream_flags,
             &out_dir,
+            CompileOptions {
+                includes: &[&smlib_inc],
+                system_includes: &[],
+                force_rebuild: false,
+            },
         )?;
+        let sm_api_cpps = collect_cpp_files(&sm_api_cpp_dir)?;
         compile_parallel(
             &cxx,
             &ar,
             "SM_API",
-            &sm_api_cpp_dir,
-            &[&sm_api_inc, &smlib_inc],
+            &sm_api_cpps,
             &upstream_flags,
             &out_dir,
+            CompileOptions {
+                includes: &[&sm_api_inc, &smlib_inc],
+                system_includes: &[],
+                force_rebuild: false,
+            },
         )?;
     }
 
-    // Compile our thin extern "C" shim with strict warnings and upstream headers as -isystem.
-    let shim_cpp = manifest_dir.join("csrc/smlib_shim.cpp");
+    // Compile the core shim and every shim_*.cpp module with strict warnings.
     let shim_inc = manifest_dir.join("csrc");
-    let shim_obj = out_dir.join("smlib_shim.o");
-    let shim_lib = out_dir.join("libsmlib_shim.a");
-
-    let mut cmd = Command::new(&cxx);
-    cmd.args(core_defines)
-        .args(["-Wall", "-Wextra", "-Wshadow"])
-        .arg("-I")
-        .arg(&shim_inc)
-        .arg("-isystem")
-        .arg(&sm_api_inc)
-        .arg("-isystem")
-        .arg(&smlib_inc)
-        .arg("-c")
-        .arg(&shim_cpp)
-        .arg("-o")
-        .arg(&shim_obj);
-    run_checked(&mut cmd, "compile smlib_shim.cpp")?;
-
-    if shim_lib.exists() {
-        let _ = fs::remove_file(&shim_lib);
-    }
-    let mut ar_cmd = Command::new(&ar);
-    ar_cmd.arg("rcs").arg(&shim_lib).arg(&shim_obj);
-    run_checked(&mut ar_cmd, "ar smlib_shim")?;
+    emit_shim_rerun_if_changed(&shim_inc)?;
+    let shim_cpps = collect_shim_cpp_files(&shim_inc)?;
+    let shim_flags: Vec<&str> = core_defines
+        .iter()
+        .copied()
+        .chain(["-Wall", "-Wextra", "-Wshadow"])
+        .collect();
+    compile_parallel(
+        &cxx,
+        &ar,
+        "smlib_shim",
+        &shim_cpps,
+        &shim_flags,
+        &out_dir,
+        CompileOptions {
+            includes: &[&shim_inc],
+            system_includes: &[&sm_api_inc, &smlib_inc],
+            force_rebuild: true,
+        },
+    )?;
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=smlib_shim");

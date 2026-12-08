@@ -9,6 +9,8 @@ pub enum SurfaceKind {
     Sphere,
     Torus,
     BSpline,
+    Extruded,
+    Revolved,
     Other,
 }
 
@@ -21,6 +23,8 @@ impl SurfaceKind {
             smlib_sys::SM_SURF_SPHERE => Self::Sphere,
             smlib_sys::SM_SURF_TORUS => Self::Torus,
             smlib_sys::SM_SURF_BSPLINE => Self::BSpline,
+            smlib_sys::SM_SURF_EXTRUDED => Self::Extruded,
+            smlib_sys::SM_SURF_REVOLVED => Self::Revolved,
             smlib_sys::SM_SURF_OTHER => Self::Other,
             _ => Self::Unknown,
         }
