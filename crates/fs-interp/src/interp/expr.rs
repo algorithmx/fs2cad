@@ -3,6 +3,7 @@
 use super::{return_block, Interp};
 use crate::env::Env;
 use crate::error::{Error, EvalResult};
+use crate::num::trunc_usize;
 use crate::value::{FnKind, Map, Value};
 use fs_syntax::ast::{
     AssignOp, BinaryOp, Expr, ExprKind, FunctionSig, LambdaBody, MapEntry, UnaryOp,
@@ -38,23 +39,10 @@ impl Interp {
             Binary { op, lhs, rhs } => self.binary(*op, lhs, rhs, env),
             Assign { op, target, value } => {
                 let rhs = self.eval(value, env)?;
-                let new = match op {
-                    AssignOp::Assign => rhs,
-                    _ => {
+                let new = match compound_op(op) {
+                    None => rhs,
+                    Some(bin) => {
                         let current = self.eval(target, env)?;
-                        let bin = match op {
-                            AssignOp::Add => BinaryOp::Add,
-                            AssignOp::Sub => BinaryOp::Sub,
-                            AssignOp::Mul => BinaryOp::Mul,
-                            AssignOp::Div => BinaryOp::Div,
-                            AssignOp::Mod => BinaryOp::Mod,
-                            AssignOp::Concat => BinaryOp::Concat,
-                            AssignOp::Pow => BinaryOp::Pow,
-                            AssignOp::Or => BinaryOp::Or,
-                            AssignOp::And => BinaryOp::And,
-                            AssignOp::Coalesce => BinaryOp::Coalesce,
-                            AssignOp::Assign => unreachable!(),
-                        };
                         self.binary_values(bin, current, rhs, env)?
                     }
                 };
@@ -267,14 +255,17 @@ impl Interp {
                 let i = idx
                     .as_number()
                     .ok_or_else(|| Error::type_error("array index must be a number"))?;
-                if i.fract() != 0.0 || i < 0.0 || i as usize >= a.len() {
-                    return Err(Error::runtime(format!(
+                match a
+                    .get(trunc_usize(i))
+                    .filter(|_| i.fract() == 0.0 && i >= 0.0)
+                {
+                    Some(v) => Ok(v.clone()),
+                    None => Err(Error::runtime(format!(
                         "array index {} out of bounds (length {})",
                         i,
                         a.len()
-                    )));
+                    ))),
                 }
-                Ok(a[i as usize].clone())
             }
             Value::Map(m) => Ok(m.get(idx).cloned().unwrap_or(Value::Undefined)),
             // `SomeEnum["NAME"]` looks a member up by name; undefined if absent.
@@ -437,19 +428,19 @@ impl Interp {
 
         // Numbers and strings have builtin behaviour.
         if let (Some(a), Some(b)) = (l.as_number(), r.as_number()) {
-            return Ok(match op {
-                Add => Value::Number(a + b),
-                Sub => Value::Number(a - b),
-                Mul => Value::Number(a * b),
-                Div => Value::Number(a / b),
-                Mod => Value::Number(a % b),
-                Pow => Value::Number(a.powf(b)),
-                Lt => Value::Bool(a < b),
-                Le => Value::Bool(a <= b),
-                Gt => Value::Bool(a > b),
-                Ge => Value::Bool(a >= b),
-                _ => unreachable!(),
-            });
+            match op {
+                Add => return Ok(Value::Number(a + b)),
+                Sub => return Ok(Value::Number(a - b)),
+                Mul => return Ok(Value::Number(a * b)),
+                Div => return Ok(Value::Number(a / b)),
+                Mod => return Ok(Value::Number(a % b)),
+                Pow => return Ok(Value::Number(a.powf(b))),
+                Lt => return Ok(Value::Bool(a < b)),
+                Le => return Ok(Value::Bool(a <= b)),
+                Gt => return Ok(Value::Bool(a > b)),
+                Ge => return Ok(Value::Bool(a >= b)),
+                _ => {}
+            }
         }
         if let (Some(a), Some(b)) = (l.as_str(), r.as_str()) {
             match op {
@@ -464,17 +455,25 @@ impl Interp {
         // Everything else goes through user-defined operator overloads.
         // `>` / `<=` / `>=` are derived from `operator<`.
         let (name, args, negate) = match op {
-            Add => ("operator+", vec![l, r], false),
-            Sub => ("operator-", vec![l, r], false),
-            Mul => ("operator*", vec![l, r], false),
-            Div => ("operator/", vec![l, r], false),
-            Mod => ("operator%", vec![l, r], false),
-            Pow => ("operator^", vec![l, r], false),
-            Lt => ("operator<", vec![l, r], false),
-            Gt => ("operator<", vec![r, l], false),
-            Le => ("operator<", vec![r, l], true),
-            Ge => ("operator<", vec![l, r], true),
-            _ => unreachable!(),
+            Add => ("operator+", [l, r], false),
+            Sub => ("operator-", [l, r], false),
+            Mul => ("operator*", [l, r], false),
+            Div => ("operator/", [l, r], false),
+            Mod => ("operator%", [l, r], false),
+            Pow => ("operator^", [l, r], false),
+            Lt => ("operator<", [l, r], false),
+            Gt => ("operator<", [r, l], false),
+            Le => ("operator<", [r, l], true),
+            Ge => ("operator<", [l, r], true),
+            // The operators left (`==`, `~`, the logical ones) return above.
+            _ => {
+                return Err(Error::type_error(format!(
+                    "`{}` is not defined for {} and {}",
+                    op.symbol(),
+                    l.type_name(),
+                    r.type_name()
+                )))
+            }
         };
         let overloads = self.overloads(env, name);
         let binary: Vec<_> = overloads
@@ -492,7 +491,7 @@ impl Interp {
         }
         let types = (args[0].type_name(), args[1].type_name());
         let result = self
-            .call_overloads(name, &binary, args, None)
+            .call_overloads(name, &binary, args.to_vec(), None)
             .map_err(|e| match e.kind {
                 crate::error::ErrorKind::Type(_) if e.call_stack.is_empty() => {
                     Error::type_error(format!(
@@ -515,6 +514,24 @@ impl Interp {
     }
 }
 
+/// The binary operator a compound assignment (`+=`, `||=`, ...) applies;
+/// `None` for a plain `=`.
+fn compound_op(op: &AssignOp) -> Option<BinaryOp> {
+    match op {
+        AssignOp::Add => Some(BinaryOp::Add),
+        AssignOp::Sub => Some(BinaryOp::Sub),
+        AssignOp::Mul => Some(BinaryOp::Mul),
+        AssignOp::Div => Some(BinaryOp::Div),
+        AssignOp::Mod => Some(BinaryOp::Mod),
+        AssignOp::Concat => Some(BinaryOp::Concat),
+        AssignOp::Pow => Some(BinaryOp::Pow),
+        AssignOp::Or => Some(BinaryOp::Or),
+        AssignOp::And => Some(BinaryOp::And),
+        AssignOp::Coalesce => Some(BinaryOp::Coalesce),
+        AssignOp::Assign => None,
+    }
+}
+
 /// Return `container` with `key` set to `value`, preserving type tags.
 /// Arrays accept in-range integer indices only.
 fn set_key(container: Value, key: Value, value: Value) -> EvalResult<Value> {
@@ -533,14 +550,18 @@ fn set_key(container: Value, key: Value, value: Value) -> EvalResult<Value> {
             let i = key
                 .as_number()
                 .ok_or_else(|| Error::type_error("array index must be a number"))?;
-            if i.fract() != 0.0 || i < 0.0 || i as usize >= a.len() {
+            let at = trunc_usize(i);
+            if i.fract() != 0.0 || i < 0.0 || at >= a.len() {
                 return Err(Error::runtime(format!(
                     "array index {} out of bounds (length {})",
                     i,
                     a.len()
                 )));
             }
-            Rc::make_mut(&mut a)[i as usize] = value;
+            // `at` is in bounds, as just checked.
+            if let Some(slot) = Rc::make_mut(&mut a).get_mut(at) {
+                *slot = value;
+            }
             Ok(tags.retag(Value::Array(a)))
         }
         Value::Undefined => Err(Error::type_error("cannot set a member of undefined")),

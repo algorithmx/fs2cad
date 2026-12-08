@@ -1,5 +1,17 @@
 //! Language-core tests using in-memory modules (no standard library needed).
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 use fs_interp::{Interp, MemoryLoader, StubKernel, Value};
 
 /// Build an interpreter with `main` as `test/main.fs` plus extra modules.
@@ -334,6 +346,51 @@ fn intrinsics() {
     );
     assert_eq!(num(&eval("", "@matrixDeterminant([[1, 2], [3, 4]])")), -2.0);
     assert_eq!(num(&eval("", "@indexOf([5, 6, 7], 7)")), 2.0);
+}
+
+#[test]
+fn string_builtins_count_characters() {
+    // Offsets and results are in characters, whatever their byte length.
+    assert_eq!(
+        eval("", "@substring(\"héllo wörld\", 1, 6)").as_str(),
+        Some("éllo ")
+    );
+    assert_eq!(
+        eval("", "@substring(\"日本語のテキスト\", 2, 5)").as_str(),
+        Some("語のテ")
+    );
+    assert_eq!(
+        eval("", "@substring(\"✨ab✨\", 1, 3)").as_str(),
+        Some("ab")
+    );
+    assert_eq!(eval("", "@substring(\"abc\", 2)").as_str(), Some("c"));
+    assert!(eval_err("", "@substring(\"abc\", 2, 1)").contains("out of bounds"));
+
+    assert_eq!(
+        num(&eval("", "@indexOfString(\"héllo wörld\", \"wörld\")")),
+        6.0
+    );
+    assert_eq!(
+        num(&eval("", "@indexOfString(\"héllo wörld\", \"ö\")")),
+        7.0
+    );
+    assert_eq!(num(&eval("", "@indexOfString(\"日本語\", \"本\")")), 1.0);
+    assert_eq!(num(&eval("", "@indexOfString(\"abab\", \"ab\", 1)")), 2.0);
+    assert_eq!(num(&eval("", "@indexOfString(\"héllo\", \"o\", 5)")), -1.0);
+
+    assert_eq!(
+        num(&eval("", "@indexOfRegexp(\"héllo wörld\", \"w.r\")")),
+        6.0
+    );
+    assert_eq!(
+        num(&eval("", "@indexOfRegexp(\"日本語 123\", \"[0-9]+\")")),
+        4.0
+    );
+    assert_eq!(
+        num(&eval("", "@indexOfRegexp(\"日本語 123\", \"[0-9]+\", 7)")),
+        -1.0
+    );
+    assert_eq!(num(&eval("", "@indexOfRegexp(\"héllo\", \"l+\", 3)")), 3.0);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,16 +7,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::SystemTime;
 
-fn resolve_smlib_src(manifest_dir: &Path) -> PathBuf {
+/// A fatal error of this build script. `Debug` prints the message as written,
+/// because that is how `main` reports it.
+struct BuildError(String);
+
+impl fmt::Debug for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+fn resolve_smlib_src(manifest_dir: &Path) -> Result<PathBuf, BuildError> {
     if let Some(val) = env::var_os("SMLIB_SRC") {
         let p = PathBuf::from(val);
         if p.join("source/SMLib/inc").is_dir() && p.join("source/SM_API/inc").is_dir() {
-            return p;
+            return Ok(p);
         }
-        panic!(
+        return Err(BuildError(format!(
             "SMLIB_SRC={} does not contain source/SMLib/inc and source/SM_API/inc",
             p.display()
-        );
+        )));
     }
 
     let candidates = [
@@ -25,13 +36,13 @@ fn resolve_smlib_src(manifest_dir: &Path) -> PathBuf {
     ];
     for c in &candidates {
         if c.join("source/SMLib/inc").is_dir() && c.join("source/SM_API/inc").is_dir() {
-            return fs::canonicalize(c).unwrap_or_else(|_| c.clone());
+            return Ok(fs::canonicalize(c).unwrap_or_else(|_| c.clone()));
         }
     }
-    panic!(
+    Err(BuildError(format!(
         "Could not locate usd-brep repository. Set SMLIB_SRC=/path/to/usd-brep. Checked: {:?}",
         candidates
-    );
+    )))
 }
 
 fn modified_time(path: &Path) -> Option<SystemTime> {
@@ -45,23 +56,26 @@ fn is_newer(src: &Path, obj: &Path) -> bool {
     }
 }
 
-fn collect_cpp_files(dir: &Path) -> Vec<PathBuf> {
+fn collect_cpp_files(dir: &Path) -> Result<Vec<PathBuf>, BuildError> {
     let mut files: Vec<PathBuf> = fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map_err(|e| BuildError(format!("failed to read {}: {e}", dir.display())))?
         .filter_map(|e| e.ok().map(|ent| ent.path()))
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("cpp"))
         .collect();
     files.sort();
-    files
+    Ok(files)
 }
 
-fn run_checked(cmd: &mut Command, label: &str) {
+fn run_checked(cmd: &mut Command, label: &str) -> Result<(), BuildError> {
     let status = cmd
         .status()
-        .unwrap_or_else(|e| panic!("failed to spawn {label}: {e}"));
+        .map_err(|e| BuildError(format!("failed to spawn {label}: {e}")))?;
     if !status.success() {
-        panic!("{label} failed with exit status {status}");
+        return Err(BuildError(format!(
+            "{label} failed with exit status {status}"
+        )));
     }
+    Ok(())
 }
 
 fn compile_parallel(
@@ -72,17 +86,21 @@ fn compile_parallel(
     includes: &[&Path],
     base_flags: &[&str],
     out_dir: &Path,
-) {
+) -> Result<(), BuildError> {
     let obj_dir = out_dir.join("objs").join(name);
-    fs::create_dir_all(&obj_dir).expect("create obj dir");
+    fs::create_dir_all(&obj_dir)
+        .map_err(|e| BuildError(format!("create obj dir {}: {e}", obj_dir.display())))?;
     let archive = out_dir.join(format!("lib{name}.a"));
 
-    let cpps = collect_cpp_files(src_dir);
+    let cpps = collect_cpp_files(src_dir)?;
     let mut all_objs = Vec::with_capacity(cpps.len());
     let mut to_compile = Vec::new();
 
     for cpp in cpps {
-        let stem = cpp.file_stem().unwrap().to_string_lossy().into_owned();
+        let stem = cpp
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .ok_or_else(|| BuildError(format!("{} has no file name", cpp.display())))?;
         let obj = obj_dir.join(format!("{stem}.o"));
         if is_newer(&cpp, &obj) {
             to_compile.push((cpp, obj.clone()));
@@ -105,15 +123,14 @@ fn compile_parallel(
 
         let next_idx = AtomicUsize::new(0);
         let total = to_compile.len();
-        thread::scope(|scope| {
+        thread::scope(|scope| -> Result<(), BuildError> {
             let mut handles = Vec::new();
             for _ in 0..jobs.min(total) {
                 handles.push(scope.spawn(|| loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= total {
-                        break;
-                    }
-                    let (ref cpp, ref obj) = to_compile[i];
+                    let Some((cpp, obj)) = to_compile.get(next_idx.fetch_add(1, Ordering::Relaxed))
+                    else {
+                        break Ok(());
+                    };
                     let mut cmd = Command::new(cxx);
                     cmd.args(base_flags);
                     for inc in includes {
@@ -122,23 +139,25 @@ fn compile_parallel(
                     cmd.arg("-c").arg(cpp).arg("-o").arg(obj);
                     let out = cmd
                         .output()
-                        .unwrap_or_else(|e| panic!("failed to run {cxx}: {e}"));
+                        .map_err(|e| BuildError(format!("failed to run {cxx}: {e}")))?;
                     if !out.status.success() {
                         let stderr = String::from_utf8_lossy(&out.stderr);
                         let stdout = String::from_utf8_lossy(&out.stdout);
-                        panic!(
+                        return Err(BuildError(format!(
                             "C++ compilation failed for {}:\n{}\n{}",
                             cpp.display(),
                             stdout,
                             stderr
-                        );
+                        )));
                     }
                 }));
             }
             for h in handles {
-                h.join().expect("compiler thread panicked");
+                h.join()
+                    .map_err(|_| BuildError(String::from("compiler thread panicked")))??;
             }
-        });
+            Ok(())
+        })?;
     }
 
     if archive_stale {
@@ -150,11 +169,12 @@ fn compile_parallel(
         for obj in &all_objs {
             cmd.arg(obj);
         }
-        run_checked(&mut cmd, &format!("ar {name}"));
+        run_checked(&mut cmd, &format!("ar {name}"))?;
     }
+    Ok(())
 }
 
-fn main() {
+fn main() -> Result<(), BuildError> {
     println!("cargo:rerun-if-env-changed=SMLIB_SRC");
     println!("cargo:rerun-if-env-changed=SMLIB_PREBUILT_DIR");
     println!("cargo:rerun-if-env-changed=CXX");
@@ -162,9 +182,14 @@ fn main() {
     println!("cargo:rerun-if-changed=csrc/smlib_shim.h");
     println!("cargo:rerun-if-changed=csrc/smlib_shim.cpp");
 
-    let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let smlib_src = resolve_smlib_src(&manifest_dir);
+    let manifest_dir = PathBuf::from(
+        env::var_os("CARGO_MANIFEST_DIR")
+            .ok_or_else(|| BuildError(String::from("CARGO_MANIFEST_DIR is not set")))?,
+    );
+    let out_dir = PathBuf::from(
+        env::var_os("OUT_DIR").ok_or_else(|| BuildError(String::from("OUT_DIR is not set")))?,
+    );
+    let smlib_src = resolve_smlib_src(&manifest_dir)?;
 
     let smlib_inc = smlib_src.join("source/SMLib/inc");
     let sm_api_inc = smlib_src.join("source/SM_API/inc");
@@ -222,7 +247,7 @@ fn main() {
             &[&smlib_inc],
             &upstream_flags,
             &out_dir,
-        );
+        )?;
         compile_parallel(
             &cxx,
             &ar,
@@ -231,7 +256,7 @@ fn main() {
             &[&sm_api_inc, &smlib_inc],
             &upstream_flags,
             &out_dir,
-        );
+        )?;
     }
 
     // Compile our thin extern "C" shim with strict warnings and upstream headers as -isystem.
@@ -253,14 +278,14 @@ fn main() {
         .arg(&shim_cpp)
         .arg("-o")
         .arg(&shim_obj);
-    run_checked(&mut cmd, "compile smlib_shim.cpp");
+    run_checked(&mut cmd, "compile smlib_shim.cpp")?;
 
     if shim_lib.exists() {
         let _ = fs::remove_file(&shim_lib);
     }
     let mut ar_cmd = Command::new(&ar);
     ar_cmd.arg("rcs").arg(&shim_lib).arg(&shim_obj);
-    run_checked(&mut ar_cmd, "ar smlib_shim");
+    run_checked(&mut ar_cmd, "ar smlib_shim")?;
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=smlib_shim");
@@ -268,4 +293,5 @@ fn main() {
     println!("cargo:rustc-link-lib=static=SMLib");
     println!("cargo:rustc-link-lib=stdc++");
     println!("cargo:rustc-link-lib=m");
+    Ok(())
 }

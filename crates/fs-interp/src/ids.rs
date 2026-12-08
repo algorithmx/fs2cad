@@ -16,7 +16,13 @@ pub fn values_sorted_by_id(
     let mut entries: Vec<(Option<u64>, u32, &Value)> = id_to_value
         .iter()
         .enumerate()
-        .map(|(i, (key, value))| (start_order(key), i as u32, value))
+        .map(|(i, (key, value))| {
+            (
+                start_order(key),
+                u32::try_from(i).unwrap_or(u32::MAX),
+                value,
+            )
+        })
         .collect();
     // `Option` sorts `None` first, so never-started keys get their own flag
     // to send them last.

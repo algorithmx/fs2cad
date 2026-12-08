@@ -30,7 +30,7 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let rest = &args[1..];
+    let rest = args.get(1..).unwrap_or(&[]);
     let result = match cmd.as_str() {
         "check" => check(rest),
         "dump" => dump(rest),
@@ -66,6 +66,14 @@ const USAGE: &str = "usage:
                                    evaluate <expr> in a std-library module's scope (default geometry.fs)
   fscript std-check --std <dir> [--verbose]
                                    load the whole std library and evaluate every top-level constant";
+
+/// A `usize` as an `f64`, rounded to nearest like the `as` cast.
+fn to_f64(n: usize) -> f64 {
+    // Split at 2^32 so each half converts exactly; the single final addition
+    // rounds once.
+    f64::from(u32::try_from(n.checked_shr(32).unwrap_or(0)).unwrap_or(0)) * 4294967296.0
+        + f64::from(u32::try_from(n & 0xffff_ffff).unwrap_or(0))
+}
 
 /// Expand files and directories into a sorted list of `.fs` files.
 fn collect_files(paths: &[String]) -> std::io::Result<Vec<PathBuf>> {
@@ -112,9 +120,9 @@ fn check(paths: &[String]) -> std::io::Result<bool> {
     let mut bytes = 0usize;
     for file in &files {
         let src = read(file)?;
-        bytes += src.len();
+        bytes = bytes.saturating_add(src.len());
         if let Err(e) = parse_module(&src) {
-            failed += 1;
+            failed = failed.saturating_add(1);
             eprintln!("{}", e.render(&file.display().to_string(), &src));
         }
     }
@@ -122,9 +130,9 @@ fn check(paths: &[String]) -> std::io::Result<bool> {
     println!(
         "{} files, {} ok, {} failed ({:.1} KB in {:.0} ms)",
         files.len(),
-        files.len() - failed,
+        files.len().saturating_sub(failed),
         failed,
-        bytes as f64 / 1024.0,
+        to_f64(bytes) / 1024.0,
         elapsed.as_secs_f64() * 1000.0
     );
     Ok(failed == 0)
@@ -140,10 +148,8 @@ fn dump(args: &[String]) -> std::io::Result<bool> {
     match parse_module(&src) {
         Ok(module) => {
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&module).expect("serialize")
-                );
+                let json = serde_json::to_string_pretty(&module).map_err(std::io::Error::other)?;
+                println!("{json}");
             } else {
                 println!("{module:#?}");
             }
@@ -192,7 +198,7 @@ fn stats(paths: &[String]) -> std::io::Result<bool> {
         let module: Module = match parse_module(&src) {
             Ok(m) => m,
             Err(_) => {
-                failed += 1;
+                failed = failed.saturating_add(1);
                 continue;
             }
         };
@@ -200,7 +206,8 @@ fn stats(paths: &[String]) -> std::io::Result<bool> {
             let key = match &item.kind {
                 ItemKind::Import(i) => {
                     if let Some(p) = i.path() {
-                        *imports.entry(p.to_string()).or_default() += 1;
+                        let imported = imports.entry(p.to_string()).or_default();
+                        *imported = imported.saturating_add(1);
                     }
                     "import"
                 }
@@ -212,9 +219,10 @@ fn stats(paths: &[String]) -> std::io::Result<bool> {
                 ItemKind::Const(_) => "const",
                 ItemKind::Var(_) => "var",
             };
-            *counts.entry(key).or_default() += 1;
+            let count = counts.entry(key).or_default();
+            *count = count.saturating_add(1);
             if item.export {
-                exported += 1;
+                exported = exported.saturating_add(1);
             }
         }
     }
@@ -239,25 +247,28 @@ fn std_args(args: &[String]) -> Result<(String, Vec<String>, Vec<String>), Strin
     let mut flags = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let Some(arg) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        match arg {
             "--std" => {
-                std = args.get(i + 1).cloned();
-                i += 2;
+                std = args.get(i.saturating_add(1)).cloned();
+                i = i.saturating_add(2);
             }
             f if f.starts_with('-') && f != "-m" => {
                 flags.push(f.to_string());
-                i += 1;
+                i = i.saturating_add(1);
             }
             "-m" => {
                 flags.push(format!(
                     "-m={}",
-                    args.get(i + 1).cloned().unwrap_or_default()
+                    args.get(i.saturating_add(1)).cloned().unwrap_or_default()
                 ));
-                i += 2;
+                i = i.saturating_add(2);
             }
             other => {
                 positional.push(other.to_string());
-                i += 1;
+                i = i.saturating_add(1);
             }
         }
     }
@@ -325,12 +336,13 @@ fn std_check(args: &[String]) -> std::io::Result<bool> {
     let mut total = 0usize;
     let mut by_kind: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for m in &modules {
-        total += m
-            .globals
-            .borrow()
-            .values()
-            .filter(|s| s.lazy.is_some())
-            .count();
+        total = total.saturating_add(
+            m.globals
+                .borrow()
+                .values()
+                .filter(|s| s.lazy.is_some())
+                .count(),
+        );
         for (name, err) in interp.force_all_globals(m) {
             let kind = match &err.kind {
                 fs_interp::ErrorKind::Unimplemented(b) => format!("unimplemented {b}"),
@@ -355,7 +367,7 @@ fn std_check(args: &[String]) -> std::io::Result<bool> {
         modules.len(),
         load_time.as_secs_f64() * 1000.0,
         total,
-        total - failed,
+        total.saturating_sub(failed),
         failed
     );
     for (kind, names) in &by_kind {

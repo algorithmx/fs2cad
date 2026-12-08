@@ -23,6 +23,7 @@ pub mod intrinsics;
 pub mod kernel;
 pub mod loader;
 pub mod matrix;
+mod num;
 pub mod value;
 pub mod version;
 

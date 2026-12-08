@@ -90,7 +90,8 @@ impl CadKernel {
 
     /// A context, as `@newContext` makes one.
     pub fn new_context(&self, version: f64) -> CadContext {
-        self.next_context.set(self.next_context.get() + 1);
+        self.next_context
+            .set(self.next_context.get().saturating_add(1));
         CadContext::new(self.next_context.get(), version)
     }
 
@@ -383,11 +384,9 @@ impl Kernel for CadKernel {
             | "@recordQuery" => self.feature_record(name, args, host),
             "@opPoint" | "@opPlane" | "@opSphere" => self.operation(name, args, host),
             _ => {
-                *self
-                    .unhandled
-                    .borrow_mut()
-                    .entry(name.to_string())
-                    .or_default() += 1;
+                let mut unhandled = self.unhandled.borrow_mut();
+                let count = unhandled.entry(name.to_string()).or_default();
+                *count = count.saturating_add(1);
                 BuiltinResult::NotHandled
             }
         }
@@ -492,9 +491,11 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// plane's origin, with the plane's x and y axes for sides.
 fn plane_sheet(plane: PlaneFrame, width: f64, height: f64) -> Result<SmBrep, SmError> {
     let y_axis = cross(plane.normal, plane.x_axis);
-    let corner = std::array::from_fn::<f64, 3, _>(|i| {
-        plane.origin[i] - width / 2.0 * plane.x_axis[i] - height / 2.0 * y_axis[i]
-    });
+    let corner = [
+        plane.origin[0] - width / 2.0 * plane.x_axis[0] - height / 2.0 * y_axis[0],
+        plane.origin[1] - width / 2.0 * plane.x_axis[1] - height / 2.0 * y_axis[1],
+        plane.origin[2] - width / 2.0 * plane.x_axis[2] - height / 2.0 * y_axis[2],
+    ];
     SmBrep::plane_sheet(corner, plane.x_axis, y_axis, width, height)
 }
 

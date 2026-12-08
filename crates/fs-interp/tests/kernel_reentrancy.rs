@@ -2,6 +2,18 @@
 //! builtin: the kernel stays available for the nested call (retires R05, the
 //! detached-kernel limitation).
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 mod common;
 
 use common::{std_dir, strings};

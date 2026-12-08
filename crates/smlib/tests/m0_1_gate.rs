@@ -11,6 +11,18 @@ fn with_kernel<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// A component of a unit vector, rounded to its sign: -1, 0 or 1.
+fn rounded(x: f64) -> i32 {
+    let r = x.round();
+    if r < 0.0 {
+        -1
+    } else if r > 0.0 {
+        1
+    } else {
+        0
+    }
+}
+
 fn rect_curves_xy(x0: f64, y0: f64, x1: f64, y1: f64, z: f64) -> Vec<CurveInput> {
     vec![
         CurveInput::Line {
@@ -135,11 +147,7 @@ fn m0_1_box_outward_normals() {
         for f in &snap.faces {
             let n = f.outward_normal();
             // Round to nearest integer axis direction to verify exact outward sign.
-            let key = (
-                n[0].round() as i32,
-                n[1].round() as i32,
-                n[2].round() as i32,
-            );
+            let key = (rounded(n[0]), rounded(n[1]), rounded(n[2]));
             normals.insert(key);
         }
         let expected: BTreeSet<(i32, i32, i32)> = [
@@ -240,7 +248,7 @@ fn m0_1_copy_transform_union_intersection_tess_and_smb() {
         let mesh = b1.tessellate(&TessParams::default()).unwrap();
         assert!(mesh.triangle_count() >= 12 || !mesh.triangles.is_empty());
         assert_eq!(mesh.triangles.len(), mesh.face_ids.len());
-        assert!((mesh.signed_volume() - 1500.0).abs() < 1e-3);
+        assert!((mesh.signed_volume().unwrap() - 1500.0).abs() < 1e-3);
         for n in &mesh.normals {
             let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
             assert!((len - 1.0).abs() < 1e-6);
@@ -249,7 +257,7 @@ fn m0_1_copy_transform_union_intersection_tess_and_smb() {
         // .smb round-trip check (binary & ASCII) including attribute tag survival!
         let mut snap_before_save = b1.inspect(false).unwrap();
         // Tag every face uniquely on the unioned body and verify all survive .smb!
-        for f in 0..snap_before_save.faces.len() as u32 {
+        for f in 0..u32::try_from(snap_before_save.faces.len()).unwrap() {
             b1.set_face_tag(f, 800 + i64::from(f)).unwrap();
         }
         snap_before_save = b1.inspect(false).unwrap();

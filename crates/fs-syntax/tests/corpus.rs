@@ -6,6 +6,18 @@
 //! <https://github.com/yepher/feature_script_std> lands if you clone it
 //! beside `feature-script-parser`). Missing corpus = test skipped.
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 use fs_syntax::{parse_module, print_module};
 use std::path::PathBuf;
 

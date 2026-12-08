@@ -2,6 +2,18 @@
 
 use std::fmt;
 
+/// A `u32` byte offset as a `usize` index. A `u32` always fits in `usize` where
+/// the parser runs, so the fallback is never taken.
+pub(crate) fn widen(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// A `usize` byte offset as the `u32` of a [`Span`]. A source longer than `u32`
+/// can address is cut off at its last byte.
+pub(crate) fn narrow(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
 /// A byte range into the source text. `end` is exclusive.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -24,15 +36,17 @@ impl Span {
     }
 
     pub fn len(self) -> usize {
-        (self.end - self.start) as usize
+        widen(self.end.saturating_sub(self.start))
     }
 
     pub fn is_empty(self) -> bool {
         self.start == self.end
     }
 
-    pub fn slice(self, src: &str) -> &str {
-        &src[self.start as usize..self.end as usize]
+    /// The text of `src` that the span covers. `None` when the span does not
+    /// lie on character boundaries of `src`, or reaches past its end.
+    pub fn slice(self, src: &str) -> Option<&str> {
+        src.get(widen(self.start)..widen(self.end))
     }
 }
 
@@ -66,7 +80,7 @@ impl LineIndex {
         let mut line_starts = vec![0u32];
         for (i, b) in src.bytes().enumerate() {
             if b == b'\n' {
-                line_starts.push(i as u32 + 1);
+                line_starts.push(narrow(i).saturating_add(1));
             }
         }
         LineIndex { line_starts }
@@ -76,11 +90,13 @@ impl LineIndex {
     pub fn line_col(&self, offset: u32) -> LineCol {
         let line = match self.line_starts.binary_search(&offset) {
             Ok(i) => i,
-            Err(i) => i - 1,
+            Err(i) => i.saturating_sub(1),
         };
         LineCol {
-            line: line as u32 + 1,
-            col: offset - self.line_starts[line] + 1,
+            line: narrow(line).saturating_add(1),
+            col: offset
+                .saturating_sub(self.line_starts.get(line).copied().unwrap_or(0))
+                .saturating_add(1),
         }
     }
 

@@ -24,7 +24,7 @@ pub fn member_version(member: &str) -> Option<f64> {
     let end = digits
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(digits.len());
-    digits[..end].parse().ok()
+    digits.get(..end).and_then(|number| number.parse().ok())
 }
 
 /// `@isAtVersionOrLater(context, introduced [, asVersion])`: whether the

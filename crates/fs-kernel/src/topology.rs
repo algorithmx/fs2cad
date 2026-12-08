@@ -101,60 +101,67 @@ impl LogicalTopologyView {
         // Which edges are pieces of one entity, and which vertices are hidden.
         let mut pieces = Pieces::new(snapshot.edges.len());
         let mut vertex_hidden = vec![false; snapshot.vertices.len()];
-        for (vi, vertex) in snapshot.vertices.iter().enumerate() {
-            let visible: Vec<usize> = vertex
+        for (vi, (vertex, hidden)) in snapshot
+            .vertices
+            .iter()
+            .zip(vertex_hidden.iter_mut())
+            .enumerate()
+        {
+            let visible: Vec<u32> = vertex
                 .incident_edges
                 .iter()
-                .map(|&e| e as usize)
-                .filter(|&e| is_seam.get(e) == Some(&false))
+                .copied()
+                .filter(|&e| is_seam.get(widen(e)) == Some(&false))
                 .collect();
-            let closes_at = |edge: &EdgeInfo| {
-                edge.start_vertex == Some(vi as u32) && edge.end_vertex == Some(vi as u32)
+            let here = u32::try_from(vi).unwrap_or(u32::MAX);
+            let edge = |e: u32| snapshot.edges.get(widen(e));
+            let closes_at = |e: u32| {
+                edge(e).is_some_and(|edge| {
+                    edge.start_vertex == Some(here) && edge.end_vertex == Some(here)
+                })
             };
             // (A) nothing but seams reaches it, or (B) what reaches it all
             // closes there: it is a point on a periodic boundary.
-            if visible.is_empty() || visible.iter().all(|e| closes_at(&snapshot.edges[*e])) {
-                vertex_hidden[vi] = true;
+            if visible.is_empty() || visible.iter().all(|&e| closes_at(e)) {
+                *hidden = true;
             } else if let [a, b] = visible[..] {
                 let on_periodic_boundary = vertex.is_on_seam || vertex.is_on_pole;
-                let (a, b) = (&snapshot.edges[a], &snapshot.edges[b]);
-                if (solid || on_periodic_boundary) && continues(a, b, vertex, &snapshot) {
-                    vertex_hidden[vi] = true;
-                    pieces.join(a.index as usize, b.index as usize);
+                if let (Some(a), Some(b)) = (edge(a), edge(b)) {
+                    if (solid || on_periodic_boundary) && continues(a, b, vertex, &snapshot) {
+                        *hidden = true;
+                        pieces.join(widen(a.index), widen(b.index));
+                    }
                 }
             }
         }
 
         let mut hidden_edges = Vec::new();
         let mut groups: BTreeMap<usize, Vec<RawEntity>> = BTreeMap::new();
-        for (ei, edge) in snapshot.edges.iter().enumerate() {
+        for (ei, (edge, seam)) in snapshot.edges.iter().zip(&is_seam).enumerate() {
             let raw = raw_entity(edge.tag, ei);
-            if is_seam[ei] {
+            if *seam {
                 hidden_edges.push(raw);
             } else {
                 groups.entry(pieces.root(ei)).or_default().push(raw);
             }
         }
         let mut groups: Vec<Vec<RawEntity>> = groups.into_values().collect();
-        groups.sort_by_key(|group| group[0].index);
+        groups.sort_by_key(|group| group.first().map_or(0, |piece| piece.index));
         let edges = groups
             .into_iter()
             .map(|raw| {
-                let every_piece_closed = raw
-                    .iter()
-                    .all(|piece| snapshot.edges[piece.index as usize].is_closed);
-                let visible_end = raw.iter().any(|piece| {
-                    [
-                        snapshot.edges[piece.index as usize].start_vertex,
-                        snapshot.edges[piece.index as usize].end_vertex,
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|v| vertex_hidden.get(v as usize) == Some(&false))
+                // The edge behind a piece, which SMLib's indices always resolve.
+                let edge = |piece: &RawEntity| snapshot.edges.get(widen(piece.index));
+                let every_piece_closed = raw.iter().filter_map(edge).all(|edge| edge.is_closed);
+                let visible_end = raw.iter().filter_map(edge).any(|edge| {
+                    [edge.start_vertex, edge.end_vertex]
+                        .into_iter()
+                        .flatten()
+                        .any(|v| vertex_hidden.get(widen(v)) == Some(&false))
                 });
                 LogicalEntity {
                     kind: EntityKind::Edge,
-                    tag: raw[0].tag,
+                    tag: raw.first().map_or(EntityTag::new(0), |piece| piece.tag),
                     raw,
                     closed: every_piece_closed || !visible_end,
                 }
@@ -175,9 +182,9 @@ impl LogicalTopologyView {
 
         let mut vertices = Vec::new();
         let mut hidden_vertices = Vec::new();
-        for (vi, vertex) in snapshot.vertices.iter().enumerate() {
+        for (vi, (vertex, hidden)) in snapshot.vertices.iter().zip(&vertex_hidden).enumerate() {
             let raw = raw_entity(vertex.tag, vi);
-            if vertex_hidden[vi] {
+            if *hidden {
                 hidden_vertices.push(raw);
             } else {
                 vertices.push(LogicalEntity {
@@ -301,7 +308,7 @@ impl LogicalTopologyView {
     /// The entity of `kind` a tag names.
     pub fn entity(&self, kind: EntityKind, tag: EntityTag) -> Option<&LogicalEntity> {
         let (at_kind, at) = *self.by_tag.get(&tag)?;
-        (at_kind == kind).then(|| &self.entities(kind)[at])
+        self.entities(kind).get(at).filter(|_| at_kind == kind)
     }
 
     /// The entity behind a raw entity. `None` for a seam edge or a hidden
@@ -328,10 +335,20 @@ impl LogicalTopologyView {
     }
 }
 
+/// A `u32` index from SMLib as a `usize`. A `u32` always fits in the `usize`
+/// of the targets SMLib builds for, so the fallback is never taken.
+fn widen(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
+/// The raw entity at `index`. A negative tag, which no tag of ours is, reads
+/// as no tag.
 fn raw_entity(tag: Option<i64>, index: usize) -> RawEntity {
     RawEntity {
-        index: index as u32,
-        tag: tag.map_or(EntityTag::new(0), |tag| EntityTag::new(tag as u64)),
+        index: u32::try_from(index).unwrap_or(u32::MAX),
+        tag: tag.map_or(EntityTag::new(0), |tag| {
+            EntityTag::new(u64::try_from(tag).unwrap_or(0))
+        }),
     }
 }
 
@@ -347,18 +364,25 @@ impl Pieces {
         }
     }
 
+    /// With path halving. Every entry names an entry, so the walk ends.
     fn root(&mut self, mut at: usize) -> usize {
-        while self.parent[at] != at {
-            self.parent[at] = self.parent[self.parent[at]];
-            at = self.parent[at];
+        while let Some(parent) = self.parent.get(at).copied() {
+            if parent == at {
+                break;
+            }
+            let grandparent = self.parent.get(parent).copied().unwrap_or(parent);
+            if let Some(slot) = self.parent.get_mut(at) {
+                *slot = grandparent;
+            }
+            at = grandparent;
         }
         at
     }
 
     fn join(&mut self, a: usize, b: usize) {
         let (ra, rb) = (self.root(a), self.root(b));
-        if ra != rb {
-            self.parent[rb] = ra;
+        if let Some(slot) = self.parent.get_mut(rb) {
+            *slot = ra;
         }
     }
 }
@@ -393,7 +417,7 @@ fn dist(a: Point, b: Point) -> f64 {
 /// which SMLib reports as one point even for an edge that two vertices bound.
 fn ends(edge: &EdgeInfo, snapshot: &TopoSnapshot) -> [Point; 2] {
     let vertex = |v: Option<u32>| {
-        v.and_then(|v| snapshot.vertices.get(v as usize))
+        v.and_then(|v| snapshot.vertices.get(widen(v)))
             .map(|vertex| vertex.point)
     };
     [
@@ -457,7 +481,7 @@ fn circle_continues(a: &EdgeInfo, b: &EdgeInfo, at: Point, snapshot: &TopoSnapsh
     if axis_norm <= COLLINEAR_SINE * norm(sub(a.mid_point, ca)) * ra {
         return false;
     }
-    let n: Point = std::array::from_fn(|i| axis[i] / axis_norm);
+    let n: Point = axis.map(|x| x / axis_norm);
     dot(cross(to_at, sub(b.mid_point, ca)), n) > 0.0
 }
 
@@ -471,7 +495,11 @@ fn fit_circle(a: Point, b: Point, c: Point) -> Option<(Point, f64)> {
         return None;
     }
     let (vn, nu) = (cross(v, n), cross(n, u));
-    let center: Point = std::array::from_fn(|i| a[i] + (u2 * vn[i] + v2 * nu[i]) / (2.0 * n2));
+    let center: Point = [
+        a[0] + (u2 * vn[0] + v2 * nu[0]) / (2.0 * n2),
+        a[1] + (u2 * vn[1] + v2 * nu[1]) / (2.0 * n2),
+        a[2] + (u2 * vn[2] + v2 * nu[2]) / (2.0 * n2),
+    ];
     Some((center, dist(a, center)))
 }
 
@@ -552,7 +580,7 @@ mod tests {
                 on_pole,
                 on_seam,
             });
-            (self.vertices.len() - 1) as u32
+            u32::try_from(self.vertices.len().saturating_sub(1)).unwrap()
         }
 
         /// SMLib's box from the probe: six faces, twelve edges, eight
@@ -583,7 +611,11 @@ mod tests {
                 (6, 5),
                 (6, 7),
             ] {
-                self.line((sv, ev), corners[sv as usize], corners[ev as usize]);
+                self.line(
+                    (sv, ev),
+                    corners[usize::try_from(sv).unwrap()],
+                    corners[usize::try_from(ev).unwrap()],
+                );
             }
             for corner in corners {
                 self.vertex(*corner, false, false);
@@ -596,7 +628,7 @@ mod tests {
                     .iter()
                     .enumerate()
                     .filter(|(_, edge)| edge.ends.0 == Some(vi) || edge.ends.1 == Some(vi))
-                    .map(|(ei, _)| ei as u32)
+                    .map(|(ei, _)| u32::try_from(ei).unwrap())
                     .collect()
             };
             let faces = self
@@ -604,12 +636,12 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, (kind, loops))| FaceInfo {
-                    index: i as u32,
+                    index: u32::try_from(i).unwrap(),
                     surface_kind: *kind,
                     surface: surface(*kind),
                     orientation_same: true,
                     is_planar: *kind == SurfaceKind::Plane,
-                    tag: Some(i as i64 + 1),
+                    tag: Some(i64::try_from(i).unwrap().saturating_add(1)),
                     area: 0.0,
                     bbox: smlib::BBox3 {
                         min: [0.0; 3],
@@ -624,14 +656,19 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, e)| EdgeInfo {
-                    index: i as u32,
+                    index: u32::try_from(i).unwrap(),
                     curve_kind: e.kind,
                     is_closed: e.closed,
                     is_seam: e.seam,
                     is_manifold: true,
                     is_wire: false,
                     is_lamina: false,
-                    tag: Some(self.faces.len() as i64 + i as i64 + 1),
+                    tag: Some(
+                        i64::try_from(self.faces.len())
+                            .unwrap()
+                            .saturating_add(i64::try_from(i).unwrap())
+                            .saturating_add(1),
+                    ),
                     start_vertex: e.ends.0,
                     end_vertex: e.ends.1,
                     start_point: e.points.0,
@@ -649,12 +686,18 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, v)| VertexInfo {
-                    index: i as u32,
-                    tag: Some((self.faces.len() + self.edges.len()) as i64 + i as i64 + 1),
+                    index: u32::try_from(i).unwrap(),
+                    tag: Some(
+                        i64::try_from(self.faces.len())
+                            .unwrap()
+                            .saturating_add(i64::try_from(self.edges.len()).unwrap())
+                            .saturating_add(i64::try_from(i).unwrap())
+                            .saturating_add(1),
+                    ),
                     is_on_pole: v.on_pole,
                     is_on_seam: v.on_seam,
                     point: v.point,
-                    incident_edges: incident(i as u32),
+                    incident_edges: incident(u32::try_from(i).unwrap()),
                 })
                 .collect();
             LogicalTopologyView::build(TopoSnapshot {

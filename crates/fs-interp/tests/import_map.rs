@@ -1,6 +1,18 @@
 //! `ImportMapLoader`: the standard library, local studios, and imports of
 //! other Onshape documents mapped to local copies.
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 mod common;
 
 use common::std_dir;

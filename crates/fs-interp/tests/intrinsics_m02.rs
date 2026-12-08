@@ -1,6 +1,18 @@
 //! The M0.2 intrinsics: `@atan2`, `@exp2`, `@log10`, `@matrixSvd` and
 //! `@valuesSortedById`, and the math domain errors `math.fs` documents.
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 mod common;
 
 use common::{eval, eval_err, eval_in, num, std_interp, strings};

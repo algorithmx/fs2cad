@@ -13,6 +13,7 @@ use crate::error::{Error, ErrorKind, EvalResult, Flow, SourcePos, StackFrame, MA
 use crate::intrinsics;
 use crate::kernel::{BuiltinResult, Host, Kernel};
 use crate::loader::{DirLoader, ImportRef, ModuleLoader};
+use crate::num::to_f64;
 use crate::value::{EnumDef, FnKind, Function, Overload, TypeDef, Value};
 use fs_syntax::ast::{Block, FunctionSig, ItemKind, Module, Stmt, StmtKind, Version};
 use fs_syntax::{parse_module, LineIndex, Span};
@@ -132,7 +133,7 @@ impl Interp {
 
     /// Load a module from an already-parsed AST under the given path.
     pub fn load_parsed(&mut self, path: &str, ast: Rc<Module>) -> EvalResult<Rc<ModuleEnv>> {
-        self.generation += 1;
+        self.generation = self.generation.saturating_add(1);
         let module = ModuleEnv::new(path);
         // Register before evaluating so circular imports resolve to this
         // (partially initialised) module instead of recursing forever.
@@ -432,7 +433,7 @@ impl Interp {
             for (p, a) in ov.sig.params.iter().zip(args) {
                 if let Some(ty) = &p.ty {
                     if self.check_type(a, &ty.name, &ov.env)? {
-                        score += 1;
+                        score = score.saturating_add(1);
                     } else {
                         ok = false;
                         break;
@@ -563,7 +564,7 @@ impl Interp {
                     .as_ref()
                     .and_then(|m| *m.language_version.borrow());
                 return Ok(v
-                    .map(|n| Value::Number(n as f64))
+                    .map(|n| Value::Number(to_f64(usize::try_from(n).unwrap_or(usize::MAX))))
                     .unwrap_or(Value::Undefined));
             }
             "@internalType" => {
@@ -587,9 +588,9 @@ impl Interp {
             ))
             .at(span));
         }
-        self.kernel_depth += 1;
+        self.kernel_depth = self.kernel_depth.saturating_add(1);
         let result = self.kernel.clone().builtin(name, &args, self);
-        self.kernel_depth -= 1;
+        self.kernel_depth = self.kernel_depth.saturating_sub(1);
         match result {
             BuiltinResult::Value(v) => Ok(v),
             BuiltinResult::NotHandled => Err(Error::unimplemented(name).at(span)),

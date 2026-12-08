@@ -141,14 +141,12 @@ struct StartLog {
 
 impl StartLog {
     fn record(&mut self, context: usize, id: Vec<String>) {
-        let log = match self.contexts.iter_mut().find(|(c, _)| *c == context) {
-            Some((_, log)) => log,
-            None => {
-                self.contexts.push((context, Vec::new()));
-                &mut self.contexts.last_mut().unwrap().1
-            }
-        };
-        log.push(id);
+        if self.contexts.iter().all(|(c, _)| *c != context) {
+            self.contexts.push((context, Vec::new()));
+        }
+        if let Some((_, log)) = self.contexts.iter_mut().find(|(c, _)| *c == context) {
+            log.push(id);
+        }
     }
 
     /// When `id` was first started on `context`: 0 for the first feature.
@@ -179,7 +177,7 @@ pub struct StubKernel {
 
 /// Contexts are told apart by the address of their handle.
 fn context_key(context: &StubContext) -> usize {
-    context as *const StubContext as usize
+    std::ptr::from_ref(context).addr()
 }
 
 impl StubKernel {
@@ -322,7 +320,7 @@ impl Kernel for StubKernel {
                     let order = |id: &Value| {
                         started
                             .position(key, &id_components(id)?)
-                            .map(|at| at as u64)
+                            .map(|at| u64::try_from(at).unwrap_or(u64::MAX))
                     };
                     BuiltinResult::Value(crate::ids::values_sorted_by_id(map, order))
                 }

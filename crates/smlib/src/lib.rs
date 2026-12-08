@@ -11,6 +11,12 @@ pub mod topology;
 
 use std::sync::OnceLock;
 
+/// Widens a `u32` count or index from the shim to `usize`. A `u32` always fits in
+/// the `usize` of the targets SMLib builds for, so the fallback is never taken.
+pub(crate) fn widen(v: u32) -> usize {
+    usize::try_from(v).unwrap_or(usize::MAX)
+}
+
 pub use brep::{BBox3, MassProperties, SmBrep};
 pub use error::{Result, SmError, SmStatus};
 pub use tess::{TessParams, TriMesh};

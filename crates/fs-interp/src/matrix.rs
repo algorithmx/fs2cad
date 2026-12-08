@@ -4,6 +4,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use crate::error::{Error, EvalResult};
+use crate::num::trunc_usize;
 use crate::value::{Map, Value};
 use std::cmp::Ordering;
 
@@ -15,7 +16,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
             args.first().is_some_and(|v| to_matrix(v).is_ok()),
         )),
         "@matrixIdentity" => (|| {
-            let n = arg_num(args, 0)? as usize;
+            let n = trunc_usize(arg_num(args, 0)?);
             Ok(from_matrix(
                 (0..n)
                     .map(|i| (0..n).map(|j| if i == j { 1.0 } else { 0.0 }).collect())
@@ -27,7 +28,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
         "@matrixCwiseProduct" => elementwise(args, |a, b| a * b),
         "@matrixNegate" => arg_matrix(args, 0)
             .map(|m| from_matrix(m.iter().map(|r| r.iter().map(|x| -x).collect()).collect())),
-        "@matrixTranspose" => arg_matrix(args, 0).map(|m| from_matrix(transpose(&m))),
+        "@matrixTranspose" => arg_matrix(args, 0).and_then(|m| transpose(&m).map(from_matrix)),
         "@matrixMultiply" => multiply(args),
         "@matrixSquaredNorm" => {
             arg_matrix(args, 0).map(|m| Value::Number(m.iter().flatten().map(|x| x * x).sum()))
@@ -36,13 +37,13 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
             arg_matrix(args, 0).and_then(|m| determinant(&m).map(Value::Number))
         }
         "@matrixInverse" => arg_matrix(args, 0).and_then(|m| inverse(&m).map(from_matrix)),
-        "@matrixSvd" => arg_matrix(args, 0).map(|m| {
-            let (u, s, v) = svd(&m);
+        "@matrixSvd" => arg_matrix(args, 0).and_then(|m| {
+            let (u, s, v) = svd(&m)?;
             let mut out = Map::new();
             out.insert(Value::from("u"), from_matrix(u));
             out.insert(Value::from("s"), from_matrix(s));
             out.insert(Value::from("v"), from_matrix(v));
-            Value::map(out)
+            Ok(Value::map(out))
         }),
         "@matrixRotation3d" => rotation3d(args),
         _ => return None,
@@ -51,9 +52,9 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
 }
 
 fn arg_num(args: &[Value], i: usize) -> EvalResult<f64> {
-    args.get(i)
-        .and_then(|v| v.as_number())
-        .ok_or_else(|| Error::type_error(format!("argument {} must be a number", i + 1)))
+    args.get(i).and_then(|v| v.as_number()).ok_or_else(|| {
+        Error::type_error(format!("argument {} must be a number", i.saturating_add(1)))
+    })
 }
 
 fn to_vector(v: &Value) -> EvalResult<Vec<f64>> {
@@ -98,12 +99,45 @@ fn from_matrix(m: M) -> Value {
     Value::array(m.into_iter().map(from_vector).collect())
 }
 
-fn transpose(m: &M) -> M {
-    if m.is_empty() {
-        return Vec::new();
-    }
-    (0..m[0].len())
-        .map(|j| m.iter().map(|r| r[j]).collect())
+// Every access below goes through `row_at`, `at` and `put`. The matrices are
+// rectangular by construction, so their error reports a shape bug rather than
+// bad input.
+
+fn out_of_range() -> Error {
+    Error::runtime("matrix entry out of range")
+}
+
+/// An entry of a matrix row.
+fn row_at(row: &[f64], j: usize) -> EvalResult<f64> {
+    row.get(j).copied().ok_or_else(out_of_range)
+}
+
+/// An entry of `m`.
+fn at(m: &M, i: usize, j: usize) -> EvalResult<f64> {
+    m.get(i)
+        .ok_or_else(out_of_range)
+        .and_then(|row| row_at(row, j))
+}
+
+/// Sets an entry of `m`.
+fn put(m: &mut M, i: usize, j: usize, value: f64) -> EvalResult<()> {
+    m.get_mut(i)
+        .and_then(|row| row.get_mut(j))
+        .map(|slot| *slot = value)
+        .ok_or_else(out_of_range)
+}
+
+/// Column `j` of `m`.
+fn column(m: &M, j: usize) -> EvalResult<Vec<f64>> {
+    m.iter().map(|r| row_at(r, j)).collect()
+}
+
+fn transpose(m: &M) -> EvalResult<M> {
+    let Some(first) = m.first() else {
+        return Ok(Vec::new());
+    };
+    (0..first.len())
+        .map(|j| m.iter().map(|r| row_at(r, j)).collect())
         .collect()
 }
 
@@ -167,15 +201,38 @@ fn multiply(args: &[Value]) -> EvalResult<Value> {
         return Err(Error::runtime("matrix size mismatch"));
     }
     let cols = n.first().map(|r| r.len()).unwrap_or(0);
-    Ok(from_matrix(
-        m.iter()
-            .map(|r| {
-                (0..cols)
-                    .map(|j| (0..inner).map(|k| r[k] * n[k][j]).sum())
-                    .collect()
-            })
-            .collect(),
-    ))
+    let mut out = Vec::with_capacity(m.len());
+    for r in &m {
+        let mut row = Vec::with_capacity(cols);
+        for j in 0..cols {
+            // Summed in the same order as `Iterator::sum`.
+            let mut sum = 0.0;
+            for k in 0..inner {
+                let (x, y) = (row_at(r, k)?, at(&n, k, j)?);
+                sum += x * y;
+            }
+            row.push(sum);
+        }
+        out.push(row);
+    }
+    Ok(from_matrix(out))
+}
+
+/// The row, from row `i` on, whose column `i` entry has the largest magnitude.
+/// Of equal candidates the last wins, like `Iterator::max_by`; a NaN compares
+/// to nothing and is passed over.
+fn pivot(a: &M, i: usize, n: usize) -> EvalResult<usize> {
+    let mut p = i;
+    for x in i..n {
+        let (candidate, current) = (at(a, x, i)?.abs(), at(a, p, i)?.abs());
+        if candidate
+            .partial_cmp(&current)
+            .is_some_and(|o| o != Ordering::Less)
+        {
+            p = x;
+        }
+    }
+    Ok(p)
 }
 
 fn determinant(m: &M) -> EvalResult<f64> {
@@ -187,21 +244,20 @@ fn determinant(m: &M) -> EvalResult<f64> {
     let mut a = m.clone();
     let mut det = 1.0;
     for i in 0..n {
-        let p = (i..n)
-            .max_by(|&x, &y| a[x][i].abs().partial_cmp(&a[y][i].abs()).unwrap())
-            .unwrap();
-        if a[p][i] == 0.0 {
+        let p = pivot(&a, i, n)?;
+        if at(&a, p, i)? == 0.0 {
             return Ok(0.0);
         }
         if p != i {
             a.swap(p, i);
             det = -det;
         }
-        det *= a[i][i];
-        for r in i + 1..n {
-            let f = a[r][i] / a[i][i];
+        det *= at(&a, i, i)?;
+        for r in i.saturating_add(1)..n {
+            let f = at(&a, r, i)? / at(&a, i, i)?;
             for c in i..n {
-                a[r][c] -= f * a[i][c];
+                let updated = at(&a, r, c)? - f * at(&a, i, c)?;
+                put(&mut a, r, c, updated)?;
             }
         }
     }
@@ -224,39 +280,42 @@ fn inverse(m: &M) -> EvalResult<M> {
             row
         })
         .collect();
+    let width = n.saturating_mul(2);
     for i in 0..n {
-        let p = (i..n)
-            .max_by(|&x, &y| a[x][i].abs().partial_cmp(&a[y][i].abs()).unwrap())
-            .unwrap();
+        let p = pivot(&a, i, n)?;
         a.swap(p, i);
-        let pivot = a[i][i];
-        for c in 0..2 * n {
-            a[i][c] /= pivot;
+        let pivot = at(&a, i, i)?;
+        for c in 0..width {
+            let scaled = at(&a, i, c)? / pivot;
+            put(&mut a, i, c, scaled)?;
         }
         for r in 0..n {
             if r != i {
-                let f = a[r][i];
-                for c in 0..2 * n {
-                    a[r][c] -= f * a[i][c];
+                let f = at(&a, r, i)?;
+                for c in 0..width {
+                    let updated = at(&a, r, c)? - f * at(&a, i, c)?;
+                    put(&mut a, r, c, updated)?;
                 }
             }
         }
     }
-    Ok(a.into_iter().map(|r| r[n..].to_vec()).collect())
+    Ok(a.into_iter()
+        .map(|r| r.get(n..).map(<[f64]>::to_vec).unwrap_or_default())
+        .collect())
 }
 
 /// `@matrixRotation3d(axis, angleRadians)` — Rodrigues' rotation matrix.
 fn rotation3d(args: &[Value]) -> EvalResult<Value> {
     let axis = to_vector(args.first().ok_or_else(|| Error::runtime("missing axis"))?)?;
     let angle = arg_num(args, 1)?;
-    if axis.len() != 3 {
+    let [x, y, z] = axis.as_slice() else {
         return Err(Error::runtime("rotation axis must have 3 components"));
-    }
+    };
     let len = axis.iter().map(|x| x * x).sum::<f64>().sqrt();
     if len == 0.0 {
         return Err(Error::runtime("rotation axis must be non-zero"));
     }
-    let (x, y, z) = (axis[0] / len, axis[1] / len, axis[2] / len);
+    let (x, y, z) = (x / len, y / len, z / len);
     let (s, c) = angle.sin_cos();
     let t = 1.0 - c;
     Ok(from_matrix(vec![
@@ -289,12 +348,42 @@ fn identity(n: usize) -> M {
         .collect()
 }
 
-fn column_norm(m: &M, j: usize) -> f64 {
-    m.iter().map(|r| r[j] * r[j]).sum::<f64>().sqrt()
+fn column_norm(m: &M, j: usize) -> EvalResult<f64> {
+    let col = column(m, j)?;
+    Ok(col.iter().map(|x| x * x).sum::<f64>().sqrt())
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// Whether `m`, which must be square, equals its transpose.
+fn is_symmetric(m: &M) -> EvalResult<bool> {
+    let n = m.len();
+    for i in 0..n {
+        for j in 0..n {
+            if at(m, i, j)? != at(m, j, i)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The diagonal entries of the two columns of a 2×2 pair; `None` where a
+/// column is missing.
+fn diagonal2(cols: &MaybeColumns) -> Option<(f64, f64)> {
+    Some((
+        cols.first()?.as_ref()?.first().copied()?,
+        cols.get(1)?.as_ref()?.get(1).copied()?,
+    ))
+}
+
+/// Negates column `i` of `cols`, if it has one.
+fn negate_column(cols: &mut MaybeColumns, i: usize) {
+    if let Some(col) = cols.get_mut(i).and_then(|c| c.as_mut()) {
+        col.iter_mut().for_each(|x| *x = -*x);
+    }
 }
 
 /// `@matrixSvd(m)`: `m == u * s * transpose(v)` with `u` n×n, `s` n×p diagonal
@@ -307,17 +396,17 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 /// (its left and right singular vectors are the same), and for 2×2 `u` is made
 /// symmetric: `editCurve.fs` takes row 1 of `u` for such a matrix and wants
 /// the eigenvector of its smallest eigenvalue, which is then column 1 too.
-fn svd(m: &M) -> (M, M, M) {
+fn svd(m: &M) -> EvalResult<(M, M, M)> {
     let n = m.len();
     let p = m.first().map_or(0, |r| r.len());
     // Work on the transpose when there are more columns than rows, so that
     // the columns to orthogonalise are the short ones.
     let flipped = p > n;
     let (rows, cols) = if flipped { (p, n) } else { (n, p) };
-    let entry = |i: usize, j: usize| if flipped { m[j][i] } else { m[i][j] };
+    let entry = |i: usize, j: usize| if flipped { at(m, j, i) } else { at(m, i, j) };
     let mut b: M = (0..rows)
         .map(|i| (0..cols).map(|j| entry(i, j)).collect())
-        .collect();
+        .collect::<EvalResult<M>>()?;
     // `v` accumulates the rotations, so that `b == (m or mᵀ) * v`.
     let mut v: M = identity(cols);
 
@@ -328,7 +417,7 @@ fn svd(m: &M) -> (M, M, M) {
             for first in 0..second {
                 let (mut alpha, mut beta, mut gamma) = (0.0, 0.0, 0.0);
                 for i in 0..rows {
-                    let (x, y) = (b[i][first], b[i][second]);
+                    let (x, y) = (at(&b, i, first)?, at(&b, i, second)?);
                     alpha += x * x;
                     beta += y * y;
                     gamma += x * y;
@@ -350,14 +439,14 @@ fn svd(m: &M) -> (M, M, M) {
                 }
                 rotated = true;
                 for i in 0..rows {
-                    let (x, y) = (b[i][first], b[i][second]);
-                    b[i][first] = c * x - s * y;
-                    b[i][second] = s * x + c * y;
+                    let (x, y) = (at(&b, i, first)?, at(&b, i, second)?);
+                    put(&mut b, i, first, c * x - s * y)?;
+                    put(&mut b, i, second, s * x + c * y)?;
                 }
                 for i in 0..cols {
-                    let (x, y) = (v[i][first], v[i][second]);
-                    v[i][first] = c * x - s * y;
-                    v[i][second] = s * x + c * y;
+                    let (x, y) = (at(&v, i, first)?, at(&v, i, second)?);
+                    put(&mut v, i, first, c * x - s * y)?;
+                    put(&mut v, i, second, s * x + c * y)?;
                 }
             }
         }
@@ -368,7 +457,9 @@ fn svd(m: &M) -> (M, M, M) {
 
     // Singular values, largest first. Column `j` of `b` is its singular value
     // times a left singular vector of `m` (a right one if `flipped`).
-    let mut order: Vec<(f64, usize)> = (0..cols).map(|j| (column_norm(&b, j), j)).collect();
+    let mut order: Vec<(f64, usize)> = (0..cols)
+        .map(|j| column_norm(&b, j).map(|s| (s, j)))
+        .collect::<EvalResult<_>>()?;
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let largest = order.first().map_or(0.0, |(s, _)| *s);
     let mut sigma = Vec::with_capacity(cols);
@@ -376,8 +467,11 @@ fn svd(m: &M) -> (M, M, M) {
     let mut turned: Columns = Vec::with_capacity(cols);
     for (s, j) in order {
         sigma.push(s);
-        thin.push((s > largest * SVD_ZERO).then(|| (0..rows).map(|i| b[i][j] / s).collect()));
-        turned.push((0..cols).map(|i| v[i][j]).collect());
+        let vector = (0..rows)
+            .map(|i| at(&b, i, j).map(|x| x / s))
+            .collect::<EvalResult<Vec<f64>>>();
+        thin.push((s > largest * SVD_ZERO).then_some(vector).transpose()?);
+        turned.push(column(&v, j)?);
     }
     // Left and right singular vectors as columns, `None` where there is none.
     let (mut left, mut right): (MaybeColumns, MaybeColumns) = if flipped {
@@ -386,7 +480,7 @@ fn svd(m: &M) -> (M, M, M) {
         (thin, turned.into_iter().map(Some).collect())
     };
 
-    let symmetric = n == p && (0..n).all(|i| (0..p).all(|j| m[i][j] == m[j][i]));
+    let symmetric = n == p && is_symmetric(m)?;
     if symmetric {
         // A symmetric matrix has the same left and right singular vectors.
         for (l, r) in left.iter_mut().zip(right.iter()) {
@@ -407,29 +501,31 @@ fn svd(m: &M) -> (M, M, M) {
     }
     if symmetric && n == 2 {
         // Of the sign choices, take the one with the smaller |trace|: for a
-        // symmetric 2×2 that is the one with a symmetric `u`.
-        let (u00, u11) = (left[0].as_ref().unwrap()[0], left[1].as_ref().unwrap()[1]);
-        if (u00 + u11).abs() > (u00 - u11).abs() {
-            for x in left[1].as_mut().unwrap() {
-                *x = -*x;
-            }
-            for x in right[1].as_mut().unwrap() {
-                *x = -*x;
+        // symmetric 2×2 that is the one with a symmetric `u`. A zero singular
+        // value leaves a column missing; `finish` completes it as it is.
+        if let Some((u00, u11)) = diagonal2(&left) {
+            if (u00 + u11).abs() > (u00 - u11).abs() {
+                negate_column(&mut left, 1);
+                negate_column(&mut right, 1);
             }
         }
     }
 
-    let finish = |cols: Vec<Option<Vec<f64>>>, dim| -> M {
+    let finish = |cols: Vec<Option<Vec<f64>>>, dim| -> EvalResult<M> {
         // Missing vectors (zero singular values) come last, so dropping them
         // and completing keeps each vector with its singular value.
         let mut cols: Columns = cols.into_iter().flatten().collect();
         complete_orthonormal(&mut cols, dim, dim);
         (0..dim)
-            .map(|r| cols.iter().map(|c| c[r]).collect())
+            .map(|r| {
+                cols.iter()
+                    .map(|c| c.get(r).copied().ok_or_else(out_of_range))
+                    .collect()
+            })
             .collect()
     };
-    let u = finish(left, n);
-    let v = finish(right, p);
+    let u = finish(left, n)?;
+    let v = finish(right, p)?;
     let s = (0..n)
         .map(|i| {
             (0..p)
@@ -443,7 +539,7 @@ fn svd(m: &M) -> (M, M, M) {
                 .collect()
         })
         .collect();
-    (u, s, v)
+    Ok((u, s, v))
 }
 
 /// Flip the signs of `a` (and of its partner `b`, given) so that the first
@@ -452,13 +548,17 @@ fn make_lead_positive(a: &mut [f64], b: Option<&mut [f64]>) {
     if a.is_empty() {
         return;
     }
-    let mut lead = 0;
-    for i in 1..a.len() {
-        if a[i].abs() > a[lead].abs() {
-            lead = i;
+    // The first entry of the largest magnitude: a later one wins only if it
+    // is strictly larger.
+    let lead = a.iter().enumerate().skip(1).fold(0usize, |lead, (i, x)| {
+        let larger = a.get(lead).is_some_and(|current| x.abs() > current.abs());
+        if larger {
+            i
+        } else {
+            lead
         }
-    }
-    if a[lead] < 0.0 {
+    });
+    if a.get(lead).is_some_and(|x| *x < 0.0) {
         a.iter_mut().for_each(|x| *x = -*x);
         if let Some(b) = b {
             b.iter_mut().for_each(|x| *x = -*x);
@@ -474,13 +574,15 @@ fn complete_orthonormal(cols: &mut Columns, dim: usize, count: usize) {
         let (mut best_norm, mut best) = (0.0, vec![0.0; dim]);
         for j in 0..dim {
             let mut cand = vec![0.0; dim];
-            cand[j] = 1.0;
+            if let Some(unit) = cand.get_mut(j) {
+                *unit = 1.0;
+            }
             // Projected out twice: once is not always enough.
             for _ in 0..2 {
                 for c in cols.iter() {
                     let d = dot(c, &cand);
-                    for i in 0..dim {
-                        cand[i] -= d * c[i];
+                    for (x, projected) in cand.iter_mut().zip(c) {
+                        *x -= d * projected;
                     }
                 }
             }

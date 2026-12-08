@@ -27,6 +27,7 @@
 use crate::ast::*;
 use crate::error::{ParseError, ParseResult};
 use crate::lexer::Lexer;
+use crate::num::trunc_i64;
 use crate::span::Span;
 use crate::token::{Keyword, Token, TokenKind};
 
@@ -68,9 +69,13 @@ impl Parser {
     // ------------------------------------------------------------------
 
     fn skip_docs(&mut self) {
-        while let TokenKind::DocComment(text) = &self.tokens[self.pos].kind {
+        while let Some(Token {
+            kind: TokenKind::DocComment(text),
+            ..
+        }) = self.tokens.get(self.pos)
+        {
             self.pending_doc = Some(text.clone());
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
     }
 
@@ -79,7 +84,9 @@ impl Parser {
     }
 
     fn peek(&self) -> &TokenKind {
-        &self.tokens[self.pos].kind
+        self.tokens
+            .get(self.pos)
+            .map_or(&TokenKind::Eof, |t| &t.kind)
     }
 
     /// Peek `n` tokens ahead, skipping doc comments.
@@ -87,40 +94,51 @@ impl Parser {
         let mut i = self.pos;
         let mut remaining = n;
         loop {
-            if let TokenKind::DocComment(_) = self.tokens[i].kind {
-                i += 1;
+            let Some(kind) = self.tokens.get(i).map(|t| &t.kind) else {
+                return &TokenKind::Eof;
+            };
+            if let TokenKind::DocComment(_) = kind {
+                i = i.saturating_add(1);
                 continue;
             }
-            if remaining == 0 {
-                return &self.tokens[i].kind;
+            let Some(next) = remaining.checked_sub(1) else {
+                return kind;
+            };
+            remaining = next;
+            if *kind == TokenKind::Eof {
+                return kind;
             }
-            remaining -= 1;
-            if self.tokens[i].kind == TokenKind::Eof {
-                return &self.tokens[i].kind;
-            }
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
 
     fn span(&self) -> Span {
-        self.tokens[self.pos].span
+        self.tokens
+            .get(self.pos)
+            .map_or(Span::default(), |t| t.span)
     }
 
     fn prev_span(&self) -> Span {
         let mut i = self.pos;
         while i > 0 {
-            i -= 1;
-            if !matches!(self.tokens[i].kind, TokenKind::DocComment(_)) {
-                return self.tokens[i].span;
+            i = i.saturating_sub(1);
+            let Some(t) = self.tokens.get(i) else {
+                break;
+            };
+            if !matches!(t.kind, TokenKind::DocComment(_)) {
+                return t.span;
             }
         }
-        self.tokens[0].span
+        self.tokens.first().map_or(Span::default(), |t| t.span)
     }
 
     fn advance(&mut self) -> Token {
-        let t = self.tokens[self.pos].clone();
+        let t = self.tokens.get(self.pos).cloned().unwrap_or(Token {
+            kind: TokenKind::Eof,
+            span: Span::default(),
+        });
         if t.kind != TokenKind::Eof {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
         self.pending_doc = None;
         self.skip_docs();
@@ -220,7 +238,7 @@ impl Parser {
                 let v = n
                     .parse::<f64>()
                     .map_err(|_| ParseError::new(start, "invalid version number"))?;
-                Version::Number(v as u64)
+                Version::Number(u64::try_from(trunc_i64(v)).unwrap_or(0))
             }
             TokenKind::Sparkle => {
                 self.advance();
@@ -686,9 +704,12 @@ impl Parser {
         // for-in: `var name in`, `var key, value in`, and (rarely) `name in`.
         let declared = self.at_kw(Keyword::Var) || self.at_kw(Keyword::Const);
         let off = usize::from(declared);
-        let is_for_in = match self.peek_nth(off + 1) {
+        let is_for_in = match self.peek_nth(off.saturating_add(1)) {
             TokenKind::Kw(Keyword::In) => true,
-            TokenKind::Comma => matches!(self.peek_nth(off + 3), TokenKind::Kw(Keyword::In)),
+            TokenKind::Comma => matches!(
+                self.peek_nth(off.saturating_add(3)),
+                TokenKind::Kw(Keyword::In)
+            ),
             _ => false,
         } && self.at_ident_nth(off);
         if is_for_in {
@@ -878,7 +899,7 @@ impl Parser {
                     let next_min = if op == BinaryOp::Pow {
                         level
                     } else {
-                        level + 1
+                        level.saturating_add(1)
                     };
                     let rhs = self.binary(next_min)?;
                     lhs = self.mk(
@@ -1022,21 +1043,21 @@ impl Parser {
         loop {
             match self.peek_nth(i) {
                 TokenKind::RParen => {
-                    return match self.peek_nth(i + 1) {
+                    return match self.peek_nth(i.saturating_add(1)) {
                         TokenKind::FatArrow => true,
                         TokenKind::Kw(Keyword::Returns) => {
-                            matches!(self.peek_nth(i + 3), TokenKind::FatArrow)
+                            matches!(self.peek_nth(i.saturating_add(3)), TokenKind::FatArrow)
                         }
                         _ => false,
                     }
                 }
                 k if Self::ident_text(k).is_some() => {
-                    i += 1;
+                    i = i.saturating_add(1);
                     if matches!(self.peek_nth(i), TokenKind::Kw(Keyword::Is)) {
-                        i += 2; // `is Type`
+                        i = i.saturating_add(2); // `is Type`
                     }
                     match self.peek_nth(i) {
-                        TokenKind::Comma => i += 1,
+                        TokenKind::Comma => i = i.saturating_add(1),
                         TokenKind::RParen => {}
                         _ => return false,
                     }
@@ -1082,17 +1103,17 @@ impl Parser {
         loop {
             match self.peek_nth(i) {
                 Eof => return false,
-                LParen | LBracket | LBrace => depth += 1,
+                LParen | LBracket | LBrace => depth = depth.saturating_add(1),
                 RParen | RBracket | RBrace => {
                     if depth == 0 {
                         return false;
                     }
-                    depth -= 1;
+                    depth = depth.saturating_sub(1);
                 }
-                Question if depth == 0 => open_ternaries += 1,
+                Question if depth == 0 => open_ternaries = open_ternaries.saturating_add(1),
                 Colon if depth == 0 => {
                     if open_ternaries > 0 {
-                        open_ternaries -= 1;
+                        open_ternaries = open_ternaries.saturating_sub(1);
                     } else {
                         return true;
                     }
@@ -1106,7 +1127,7 @@ impl Parser {
                 }
                 _ => {}
             }
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
 

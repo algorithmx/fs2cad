@@ -244,12 +244,18 @@ impl TopoSnapshot {
         let face_edge_slice = if raw.face_edge_indices.is_null() || raw.face_edge_index_count == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.face_edge_indices, raw.face_edge_index_count as usize)
+            std::slice::from_raw_parts(
+                raw.face_edge_indices,
+                crate::widen(raw.face_edge_index_count),
+            )
         };
         let edge_face_slice = if raw.edge_face_indices.is_null() || raw.edge_face_index_count == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.edge_face_indices, raw.edge_face_index_count as usize)
+            std::slice::from_raw_parts(
+                raw.edge_face_indices,
+                crate::widen(raw.edge_face_index_count),
+            )
         };
         let vert_edge_slice =
             if raw.vertex_edge_indices.is_null() || raw.vertex_edge_index_count == 0 {
@@ -257,24 +263,24 @@ impl TopoSnapshot {
             } else {
                 std::slice::from_raw_parts(
                     raw.vertex_edge_indices,
-                    raw.vertex_edge_index_count as usize,
+                    crate::widen(raw.vertex_edge_index_count),
                 )
             };
 
         let raw_faces = if raw.faces.is_null() || raw.face_count == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.faces, raw.face_count as usize)
+            std::slice::from_raw_parts(raw.faces, crate::widen(raw.face_count))
         };
         let raw_edges = if raw.edges.is_null() || raw.edge_count == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.edges, raw.edge_count as usize)
+            std::slice::from_raw_parts(raw.edges, crate::widen(raw.edge_count))
         };
         let raw_verts = if raw.vertices.is_null() || raw.vertex_count == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.vertices, raw.vertex_count as usize)
+            std::slice::from_raw_parts(raw.vertices, crate::widen(raw.vertex_count))
         };
 
         let faces = raw_faces
@@ -324,9 +330,9 @@ impl TopoSnapshot {
                         is_planar: f.is_planar != 0,
                     },
                 };
-                let start = f.edge_ref_offset as usize;
+                let start = crate::widen(f.edge_ref_offset);
                 let end = start
-                    .saturating_add(f.edge_ref_count as usize)
+                    .saturating_add(crate::widen(f.edge_ref_count))
                     .min(face_edge_slice.len());
                 FaceInfo {
                     index: f.index,
@@ -341,7 +347,9 @@ impl TopoSnapshot {
                         max: f.bbox_max,
                     },
                     loop_count: f.loop_count,
-                    loop_edge_indices: face_edge_slice[start..end].to_vec(),
+                    loop_edge_indices: face_edge_slice
+                        .get(start..end)
+                        .map_or_else(Vec::new, |refs| refs.to_vec()),
                 }
             })
             .collect();
@@ -349,9 +357,9 @@ impl TopoSnapshot {
         let edges = raw_edges
             .iter()
             .map(|e| {
-                let start = e.adj_face_offset as usize;
+                let start = crate::widen(e.adj_face_offset);
                 let end = start
-                    .saturating_add(e.adj_face_count as usize)
+                    .saturating_add(crate::widen(e.adj_face_count))
                     .min(edge_face_slice.len());
                 EdgeInfo {
                     index: e.index,
@@ -370,7 +378,9 @@ impl TopoSnapshot {
                     mid_tangent: e.mid_tangent,
                     length: e.length,
                     param_range: (e.param_min, e.param_max),
-                    adjacent_faces: edge_face_slice[start..end].to_vec(),
+                    adjacent_faces: edge_face_slice
+                        .get(start..end)
+                        .map_or_else(Vec::new, |faces| faces.to_vec()),
                     edgeuse_count: e.edgeuse_count,
                 }
             })
@@ -379,9 +389,9 @@ impl TopoSnapshot {
         let vertices = raw_verts
             .iter()
             .map(|v| {
-                let start = v.inc_edge_offset as usize;
+                let start = crate::widen(v.inc_edge_offset);
                 let end = start
-                    .saturating_add(v.inc_edge_count as usize)
+                    .saturating_add(crate::widen(v.inc_edge_count))
                     .min(vert_edge_slice.len());
                 VertexInfo {
                     index: v.index,
@@ -389,7 +399,9 @@ impl TopoSnapshot {
                     is_on_pole: v.is_on_pole != 0,
                     is_on_seam: v.is_on_seam != 0,
                     point: v.point,
-                    incident_edges: vert_edge_slice[start..end].to_vec(),
+                    incident_edges: vert_edge_slice
+                        .get(start..end)
+                        .map_or_else(Vec::new, |edges| edges.to_vec()),
                 }
             })
             .collect();

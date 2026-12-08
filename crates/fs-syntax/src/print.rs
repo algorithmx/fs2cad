@@ -6,6 +6,7 @@
 //! `parse(src)` for every file in the standard library.
 
 use crate::ast::*;
+use crate::num::trunc_i64;
 use std::fmt::Write;
 
 pub fn print_module(m: &Module) -> String {
@@ -63,10 +64,15 @@ impl Printer {
         }
     }
 
+    /// Appends formatted text. Writing to a `String` cannot fail.
+    fn write(&mut self, args: std::fmt::Arguments<'_>) {
+        let _ = self.out.write_fmt(args);
+    }
+
     fn module(&mut self, m: &Module) {
         if let Some(h) = &m.header {
             match h.version {
-                Version::Number(n) => write!(self.out, "FeatureScript {n};").unwrap(),
+                Version::Number(n) => self.write(format_args!("FeatureScript {n};")),
                 Version::Sparkle => self.out.push_str("FeatureScript ✨;"),
             }
             self.nl();
@@ -85,7 +91,7 @@ impl Printer {
 
     fn doc(&mut self, doc: &Option<String>) {
         if let Some(d) = doc {
-            write!(self.out, "/**{d}*/").unwrap();
+            self.write(format_args!("/**{d}*/"));
             self.nl();
         }
     }
@@ -105,21 +111,21 @@ impl Printer {
                     if n > 0 {
                         self.out.push_str(", ");
                     }
-                    write!(self.out, "{} : ", a.name.name).unwrap();
+                    self.write(format_args!("{} : ", a.name.name));
                     self.expr(&a.value);
                 }
                 self.out.push_str(");");
             }
             ItemKind::Function(f) => {
-                write!(self.out, "function {}", f.name.name).unwrap();
+                self.write(format_args!("function {}", f.name.name));
                 self.sig(&f.sig);
             }
             ItemKind::Operator(o) => {
-                write!(self.out, "operator{}", o.op).unwrap();
+                self.write(format_args!("operator{}", o.op));
                 self.sig(&o.sig);
             }
             ItemKind::Predicate(p) => {
-                write!(self.out, "predicate {}", p.name.name).unwrap();
+                self.write(format_args!("predicate {}", p.name.name));
                 self.params(&p.params);
                 if let Some(pre) = &p.precondition {
                     self.nl();
@@ -131,17 +137,17 @@ impl Printer {
                 self.block(&p.body);
             }
             ItemKind::Type(t) => {
-                write!(self.out, "type {}", t.name.name).unwrap();
+                self.write(format_args!("type {}", t.name.name));
                 if let Some(tc) = &t.typecheck {
-                    write!(self.out, " typecheck {}", tc.name).unwrap();
+                    self.write(format_args!(" typecheck {}", tc.name));
                 }
                 self.out.push(';');
             }
             ItemKind::Enum(e) => {
-                write!(self.out, "enum {}", e.name.name).unwrap();
+                self.write(format_args!("enum {}", e.name.name));
                 self.nl();
                 self.out.push('{');
-                self.indent += 1;
+                self.indent = self.indent.saturating_add(1);
                 for (n, m) in e.members.iter().enumerate() {
                     self.nl();
                     self.doc(&m.doc);
@@ -149,11 +155,11 @@ impl Printer {
                         self.annotation(a);
                     }
                     self.out.push_str(&m.name.name);
-                    if n + 1 < e.members.len() {
+                    if n.saturating_add(1) < e.members.len() {
                         self.out.push(',');
                     }
                 }
-                self.indent -= 1;
+                self.indent = self.indent.saturating_sub(1);
                 self.nl();
                 self.out.push('}');
             }
@@ -171,7 +177,7 @@ impl Printer {
     fn var_decl(&mut self, v: &VarDecl) {
         self.out.push_str(&v.name.name);
         if let Some(t) = &v.ty {
-            write!(self.out, " is {}", t.name).unwrap();
+            self.write(format_args!(" is {}", t.name));
         }
         if let Some(e) = &v.init {
             self.out.push_str(" = ");
@@ -188,7 +194,7 @@ impl Printer {
             }
             self.out.push_str(&p.name.name);
             if let Some(t) = &p.ty {
-                write!(self.out, " is {}", t.name).unwrap();
+                self.write(format_args!(" is {}", t.name));
             }
         }
         self.out.push(')');
@@ -197,7 +203,7 @@ impl Printer {
     fn sig(&mut self, sig: &FunctionSig) {
         self.params(&sig.params);
         if let Some(r) = &sig.returns {
-            write!(self.out, " returns {}", r.name).unwrap();
+            self.write(format_args!(" returns {}", r.name));
         }
         if let Some(pre) = &sig.precondition {
             self.nl();
@@ -211,22 +217,22 @@ impl Printer {
 
     fn block(&mut self, b: &Block) {
         self.out.push('{');
-        self.indent += 1;
+        self.indent = self.indent.saturating_add(1);
         for s in &b.stmts {
             self.nl();
             self.stmt(s);
         }
-        self.indent -= 1;
+        self.indent = self.indent.saturating_sub(1);
         self.nl();
         self.out.push('}');
     }
 
     /// A statement in body position (after `if (...)`, `for (...)` etc.).
     fn body(&mut self, s: &Stmt) {
-        self.indent += 1;
+        self.indent = self.indent.saturating_add(1);
         self.nl();
         self.stmt(s);
-        self.indent -= 1;
+        self.indent = self.indent.saturating_sub(1);
     }
 
     fn stmt(&mut self, s: &Stmt) {
@@ -300,9 +306,9 @@ impl Printer {
                     self.out.push_str("var ");
                 }
                 if let Some(k) = key {
-                    write!(self.out, "{}, ", k.name).unwrap();
+                    self.write(format_args!("{}, ", k.name));
                 }
-                write!(self.out, "{} in ", value.name).unwrap();
+                self.write(format_args!("{} in ", value.name));
                 self.expr(iter);
                 self.out.push(')');
                 self.body(body);
@@ -339,7 +345,7 @@ impl Printer {
                     self.nl();
                     self.out.push_str("catch");
                     if let Some(p) = &c.param {
-                        write!(self.out, " ({})", p.name).unwrap();
+                        self.write(format_args!(" ({})", p.name));
                     }
                     self.nl();
                     self.block(&c.body);
@@ -396,13 +402,13 @@ impl Printer {
         match &e.kind {
             Number(n) => {
                 if n.fract() == 0.0 && n.abs() < 1e15 {
-                    write!(self.out, "{}", *n as i64).unwrap();
+                    self.write(format_args!("{}", trunc_i64(*n)));
                 } else {
-                    write!(self.out, "{n:?}").unwrap();
+                    self.write(format_args!("{n:?}"));
                 }
             }
             Str(s) => self.string(s),
-            Bool(b) => write!(self.out, "{b}").unwrap(),
+            Bool(b) => self.write(format_args!("{b}")),
             Undefined => self.out.push_str("undefined"),
             Ident(name) => self.out.push_str(name),
             Array(items) => {
@@ -432,17 +438,17 @@ impl Printer {
                 let p = prec(e);
                 // Left-assoc: rhs needs one more; `^` is right-assoc.
                 let (lmin, rmin) = if *op == BinaryOp::Pow {
-                    (p + 1, p)
+                    (p.saturating_add(1), p)
                 } else {
-                    (p, p + 1)
+                    (p, p.saturating_add(1))
                 };
                 self.sub(lhs, lmin);
-                write!(self.out, " {} ", op.symbol()).unwrap();
+                self.write(format_args!(" {} ", op.symbol()));
                 self.sub(rhs, rmin);
             }
             Assign { op, target, value } => {
                 self.sub(target, 13);
-                write!(self.out, " {} ", op.symbol()).unwrap();
+                self.write(format_args!(" {} ", op.symbol()));
                 self.sub(value, 1);
             }
             Ternary { cond, then, else_ } => {
@@ -454,11 +460,11 @@ impl Printer {
             }
             Is { expr, ty } => {
                 self.sub(expr, 11);
-                write!(self.out, " is {}", ty.name).unwrap();
+                self.write(format_args!(" is {}", ty.name));
             }
             As { expr, ty } => {
                 self.sub(expr, 11);
-                write!(self.out, " as {}", ty.name).unwrap();
+                self.write(format_args!(" as {}", ty.name));
             }
             Member { object, name, safe } => {
                 self.sub(object, 13);
@@ -491,7 +497,7 @@ impl Printer {
             } => {
                 self.params(params);
                 if let Some(r) = returns {
-                    write!(self.out, " returns {}", r.name).unwrap();
+                    self.write(format_args!(" returns {}", r.name));
                 }
                 self.out.push_str(" => ");
                 match &**body {

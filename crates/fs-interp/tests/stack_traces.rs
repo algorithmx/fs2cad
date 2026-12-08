@@ -1,5 +1,17 @@
 //! Structured call stacks on errors: function, module, and line/column.
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 mod common;
 
 use common::{eval_err, std_dir, std_interp};
@@ -306,8 +318,12 @@ fn positions_in_the_std_library_are_real() {
         .lines()
         .enumerate()
         .find_map(|(index, text)| {
-            text.find("@opPoint(context, id, definition)")
-                .map(|at| (index as u32 + 1, at as u32 + 1))
+            text.find("@opPoint(context, id, definition)").map(|at| {
+                (
+                    u32::try_from(index.saturating_add(1)).unwrap(),
+                    u32::try_from(at.saturating_add(1)).unwrap(),
+                )
+            })
         })
         .unwrap();
     assert_eq!(

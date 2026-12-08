@@ -1,3 +1,5 @@
+use crate::error::{Result, SmError, SmStatus};
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TessParams {
     pub chord_height_tol: f64,
@@ -43,12 +45,21 @@ pub struct TriMesh {
 
 impl TriMesh {
     /// Signed enclosed volume computed via the divergence theorem on triangles.
-    pub fn signed_volume(&self) -> f64 {
+    ///
+    /// `Err` when a triangle refers to a vertex that is not in `positions`.
+    pub fn signed_volume(&self) -> Result<f64> {
         let mut sum = 0.0_f64;
-        for &[i0, i1, i2] in &self.triangles {
-            let a = self.positions[i0 as usize];
-            let b = self.positions[i1 as usize];
-            let c = self.positions[i2 as usize];
+        for (t, &[i0, i1, i2]) in self.triangles.iter().enumerate() {
+            let (Some(a), Some(b), Some(c)) = (
+                self.positions.get(crate::widen(i0)),
+                self.positions.get(crate::widen(i1)),
+                self.positions.get(crate::widen(i2)),
+            ) else {
+                return Err(SmError::new(
+                    SmStatus::InvalidInput,
+                    format!("triangle {t} refers to a vertex outside the mesh"),
+                ));
+            };
             let cross = [
                 b[1] * c[2] - b[2] * c[1],
                 b[2] * c[0] - b[0] * c[2],
@@ -56,7 +67,7 @@ impl TriMesh {
             ];
             sum += a[0] * cross[0] + a[1] * cross[1] + a[2] * cross[2];
         }
-        sum / 6.0
+        Ok(sum / 6.0)
     }
 }
 
@@ -70,23 +81,26 @@ impl Drop for RawTriMeshGuard {
 
 impl TriMesh {
     pub(crate) unsafe fn from_raw(raw: &smlib_sys::SmShimTriMesh) -> Self {
-        let vcount = raw.vertex_count as usize;
-        let tcount = raw.triangle_count as usize;
+        let vcount = crate::widen(raw.vertex_count);
+        let tcount = crate::widen(raw.triangle_count);
 
+        // Three coordinates per vertex, three indices per triangle. A count that does
+        // not fit in `usize` reads as an empty mesh.
+        let coords = |n: usize| n.checked_mul(3).unwrap_or(0);
         let pos_slice = if raw.positions.is_null() || vcount == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.positions, vcount * 3)
+            std::slice::from_raw_parts(raw.positions, coords(vcount))
         };
         let nrm_slice = if raw.normals.is_null() || vcount == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.normals, vcount * 3)
+            std::slice::from_raw_parts(raw.normals, coords(vcount))
         };
         let idx_slice = if raw.indices.is_null() || tcount == 0 {
             &[]
         } else {
-            std::slice::from_raw_parts(raw.indices, tcount * 3)
+            std::slice::from_raw_parts(raw.indices, coords(tcount))
         };
         let fid_slice = if raw.face_ids.is_null() || tcount == 0 {
             &[]

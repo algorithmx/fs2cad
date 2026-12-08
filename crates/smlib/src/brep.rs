@@ -123,7 +123,7 @@ impl SmBrep {
                     "planar_face_from_loops loop cannot be empty",
                 ));
             }
-            counts.push(lp.len() as u32);
+            counts.push(len_u32(lp.len(), "planar_face_from_loops loop")?);
             for &c in lp {
                 flat.push(c.to_ffi());
             }
@@ -132,7 +132,7 @@ impl SmBrep {
         let st = unsafe {
             smlib_sys::sm_create_planar_face_from_loops(
                 counts.as_ptr(),
-                counts.len() as u32,
+                len_u32(counts.len(), "planar_face_from_loops")?,
                 flat.as_ptr(),
                 &mut out,
             )
@@ -159,7 +159,7 @@ impl SmBrep {
         let st = unsafe {
             smlib_sys::sm_linear_sweep(
                 ffi_curves.as_ptr(),
-                ffi_curves.len() as u32,
+                len_u32(ffi_curves.len(), "linear_sweep curves")?,
                 dir.as_ptr(),
                 distance,
                 i32::from(cap_ends),
@@ -381,6 +381,16 @@ impl SmBrep {
         check_status(st)?;
         unsafe { Self::from_raw(out) }
     }
+}
+
+/// A slice length as the `u32` the shim takes; more items than fit is invalid input.
+fn len_u32(len: usize, what: &str) -> Result<u32> {
+    u32::try_from(len).map_err(|e| {
+        SmError::new(
+            SmStatus::InvalidInput,
+            format!("{what} does not fit in a u32 count: {e}"),
+        )
+    })
 }
 
 fn path_to_cstring(path: &Path) -> Result<CString> {

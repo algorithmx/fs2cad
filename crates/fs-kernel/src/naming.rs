@@ -48,7 +48,7 @@ pub fn id_path(id: &[String]) -> String {
 /// Whether `id` is `ancestor` or one of its descendants. An operation
 /// `id + "extrude"` is part of the feature `id`.
 pub fn is_within(ancestor: &[String], id: &[String]) -> bool {
-    id.len() >= ancestor.len() && &id[..ancestor.len()] == ancestor
+    id.get(..ancestor.len()) == Some(ancestor)
 }
 
 /// What SMLib carries on a face, edge or vertex.
@@ -88,8 +88,11 @@ impl TagAllocator {
 
     /// A tag no entity has had before.
     pub fn alloc(&mut self) -> EntityTag {
-        self.next += 1;
-        debug_assert!(self.next <= i32::MAX as u64, "tag does not fit a C long");
+        self.next = self.next.saturating_add(1);
+        debug_assert!(
+            self.next <= u64::from(i32::MAX.unsigned_abs()),
+            "tag does not fit a C long"
+        );
         EntityTag(self.next)
     }
 }
@@ -330,7 +333,9 @@ impl CreationIndex {
                         })
                         .is_some()
                     {
-                        creators = self.records[&carried].created_by.clone();
+                        if let Some(record) = self.records.get(&carried) {
+                            creators = record.created_by.clone();
+                        }
                     }
                     let origin = CreationOrigin::SplitFrom(carried);
                     return fresh(self, kind, body, creators, origin, tags, undo);

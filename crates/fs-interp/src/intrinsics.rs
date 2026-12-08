@@ -4,6 +4,7 @@
 //! Anything not handled here is offered to the [`crate::kernel::Kernel`].
 
 use crate::error::{Error, EvalResult};
+use crate::num::{to_f64, trunc_usize};
 use crate::value::{map_insert, Map, Value};
 use std::rc::Rc;
 
@@ -25,7 +26,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
         "@mergeMaps" => merge_maps(args),
         "@intersectMaps" => intersect_maps(args),
         // ---- strings ------------------------------------------------------
-        "@length" => str_fn(args, |s| Ok(Value::Number(s.chars().count() as f64))),
+        "@length" => str_fn(args, |s| Ok(Value::Number(to_f64(s.chars().count())))),
         "@splitIntoCharacters" => str_fn(args, |s| {
             Ok(Value::array(
                 s.chars().map(|c| Value::from(c.to_string())).collect(),
@@ -44,7 +45,7 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
         "@repeatString" => (|| {
             let s = arg_str(args, 0)?;
             let n = arg_num(args, 1)?;
-            Ok(Value::from(s.repeat(n.max(0.0) as usize)))
+            Ok(Value::from(s.repeat(trunc_usize(n.max(0.0)))))
         })(),
         "@match" => regex_match(args),
         "@replace" => regex_replace(args),
@@ -97,32 +98,36 @@ pub fn call(name: &str, args: &[Value]) -> Option<EvalResult<Value>> {
 // ---------------------------------------------------------------------------
 
 fn arg(args: &[Value], i: usize) -> EvalResult<&Value> {
-    args.get(i)
-        .ok_or_else(|| Error::runtime(format!("builtin expects at least {} arguments", i + 1)))
+    args.get(i).ok_or_else(|| {
+        Error::runtime(format!(
+            "builtin expects at least {} arguments",
+            i.saturating_add(1)
+        ))
+    })
 }
 
 fn arg_num(args: &[Value], i: usize) -> EvalResult<f64> {
-    arg(args, i)?
-        .as_number()
-        .ok_or_else(|| Error::type_error(format!("argument {} must be a number", i + 1)))
+    arg(args, i)?.as_number().ok_or_else(|| {
+        Error::type_error(format!("argument {} must be a number", i.saturating_add(1)))
+    })
 }
 
 fn arg_str(args: &[Value], i: usize) -> EvalResult<&str> {
-    arg(args, i)?
-        .as_str()
-        .ok_or_else(|| Error::type_error(format!("argument {} must be a string", i + 1)))
+    arg(args, i)?.as_str().ok_or_else(|| {
+        Error::type_error(format!("argument {} must be a string", i.saturating_add(1)))
+    })
 }
 
 fn arg_array(args: &[Value], i: usize) -> EvalResult<&Rc<Vec<Value>>> {
-    arg(args, i)?
-        .as_array()
-        .ok_or_else(|| Error::type_error(format!("argument {} must be an array", i + 1)))
+    arg(args, i)?.as_array().ok_or_else(|| {
+        Error::type_error(format!("argument {} must be an array", i.saturating_add(1)))
+    })
 }
 
 fn arg_map(args: &[Value], i: usize) -> EvalResult<&Rc<Map>> {
     arg(args, i)?
         .as_map()
-        .ok_or_else(|| Error::type_error(format!("argument {} must be a map", i + 1)))
+        .ok_or_else(|| Error::type_error(format!("argument {} must be a map", i.saturating_add(1))))
 }
 
 fn arg_index(args: &[Value], i: usize) -> EvalResult<usize> {
@@ -130,10 +135,10 @@ fn arg_index(args: &[Value], i: usize) -> EvalResult<usize> {
     if n.fract() != 0.0 || n < 0.0 {
         return Err(Error::type_error(format!(
             "argument {} must be a non-negative integer",
-            i + 1
+            i.saturating_add(1)
         )));
     }
-    Ok(n as usize)
+    Ok(trunc_usize(n))
 }
 
 fn math1(args: &[Value], f: fn(f64) -> f64) -> EvalResult<Value> {
@@ -170,9 +175,9 @@ fn str2(args: &[Value], f: impl FnOnce(&str, &str) -> Value) -> EvalResult<Value
 fn size(args: &[Value]) -> EvalResult<Value> {
     let v = arg(args, 0)?;
     match v.untagged() {
-        Value::Array(a) => Ok(Value::Number(a.len() as f64)),
-        Value::Map(m) => Ok(Value::Number(m.len() as f64)),
-        Value::Str(s) => Ok(Value::Number(s.chars().count() as f64)),
+        Value::Array(a) => Ok(Value::Number(to_f64(a.len()))),
+        Value::Map(m) => Ok(Value::Number(to_f64(m.len()))),
+        Value::Str(s) => Ok(Value::Number(to_f64(s.chars().count()))),
         other => Err(Error::type_error(format!(
             "@size: expected array or map, got {}",
             other.type_name()
@@ -206,7 +211,7 @@ fn sub_array(args: &[Value]) -> EvalResult<Value> {
             arr.len()
         )));
     }
-    Ok(src.retag(Value::array(arr[start..end].to_vec())))
+    Ok(src.retag(Value::array(arr.get(start..end).unwrap_or(&[]).to_vec())))
 }
 
 fn concatenate_arrays(args: &[Value]) -> EvalResult<Value> {
@@ -227,7 +232,7 @@ fn index_of(args: &[Value]) -> EvalResult<Value> {
     Ok(Value::Number(
         arr.iter()
             .position(|v| v == needle)
-            .map(|i| i as f64)
+            .map(to_f64)
             .unwrap_or(-1.0),
     ))
 }
@@ -245,13 +250,15 @@ fn range(args: &[Value]) -> EvalResult<Value> {
     let count = if args.len() > 2 {
         arg_index(args, 2)?
     } else {
-        (end - start).abs() as usize + 1
+        trunc_usize((end - start).abs()).saturating_add(1)
     };
     let out = if count <= 1 {
         vec![Value::Number(start)]
     } else {
         (0..count)
-            .map(|i| Value::Number(start + (end - start) * i as f64 / (count - 1) as f64))
+            .map(|i| {
+                Value::Number(start + (end - start) * to_f64(i) / to_f64(count.saturating_sub(1)))
+            })
             .collect()
     };
     Ok(Value::array(out))
@@ -288,18 +295,18 @@ fn tolerant_sort(args: &[Value]) -> EvalResult<Value> {
                 .ok_or_else(|| Error::type_error("@tolerantSort: expected numeric array"))
         })
         .collect::<EvalResult<_>>()?;
-    let mut idx: Vec<usize> = (0..nums.len()).collect();
-    idx.sort_by(|&a, &b| {
-        if (nums[a] - nums[b]).abs() <= tol {
+    let mut idx: Vec<(usize, f64)> = nums.iter().copied().enumerate().collect();
+    idx.sort_by(|(_, x), (_, y)| {
+        if (x - y).abs() <= tol {
             std::cmp::Ordering::Equal
         } else {
-            nums[a]
-                .partial_cmp(&nums[b])
-                .unwrap_or(std::cmp::Ordering::Equal)
+            x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal)
         }
     });
     Ok(Value::array(
-        idx.into_iter().map(|i| Value::Number(i as f64)).collect(),
+        idx.into_iter()
+            .map(|(i, _)| Value::Number(to_f64(i)))
+            .collect(),
     ))
 }
 
@@ -369,6 +376,13 @@ fn char_offset(s: &str, char_index: usize) -> usize {
         .unwrap_or(s.len())
 }
 
+/// The error for a text position that is not on a character boundary of its
+/// string. `char_offset` only returns boundaries, so it is for a bug in the
+/// caller, not for input.
+fn not_a_boundary() -> Error {
+    Error::runtime("text position is not on a character boundary")
+}
+
 fn substring(args: &[Value]) -> EvalResult<Value> {
     let s = arg_str(args, 0)?;
     let start = arg_index(args, 1)?;
@@ -382,7 +396,10 @@ fn substring(args: &[Value]) -> EvalResult<Value> {
             "@substring: range {start}..{end} out of bounds"
         )));
     }
-    Ok(Value::from(&s[char_offset(s, start)..char_offset(s, end)]))
+    let part = s
+        .get(char_offset(s, start)..char_offset(s, end))
+        .ok_or_else(not_a_boundary)?;
+    Ok(Value::from(part))
 }
 
 fn index_of_string(args: &[Value]) -> EvalResult<Value> {
@@ -394,10 +411,13 @@ fn index_of_string(args: &[Value]) -> EvalResult<Value> {
         0
     };
     let from = char_offset(s, start);
-    let found = s[from..]
-        .find(needle)
-        .map(|b| s[..from + b].chars().count() as f64)
-        .unwrap_or(-1.0);
+    let found = match s.get(from..).ok_or_else(not_a_boundary)?.find(needle) {
+        Some(b) => {
+            let head = s.get(..from.saturating_add(b)).ok_or_else(not_a_boundary)?;
+            to_f64(head.chars().count())
+        }
+        None => -1.0,
+    };
     Ok(Value::Number(found))
 }
 
@@ -449,10 +469,15 @@ fn index_of_regexp(args: &[Value]) -> EvalResult<Value> {
         0
     };
     let from = char_offset(s, start);
-    let found = re
-        .find(&s[from..])
-        .map(|m| s[..from + m.start()].chars().count() as f64)
-        .unwrap_or(-1.0);
+    let found = match re.find(s.get(from..).ok_or_else(not_a_boundary)?) {
+        Some(m) => {
+            let head = s
+                .get(..from.saturating_add(m.start()))
+                .ok_or_else(not_a_boundary)?;
+            to_f64(head.chars().count())
+        }
+        None => -1.0,
+    };
     Ok(Value::Number(found))
 }
 

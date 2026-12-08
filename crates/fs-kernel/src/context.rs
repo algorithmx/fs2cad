@@ -302,7 +302,7 @@ impl BodySnapshot {
 
     /// Put the body back as this copy has it, as one changed just now.
     fn restore(self, state: &mut ContextState, id: BodyId) {
-        state.clock += 1;
+        state.clock = state.clock.saturating_add(1);
         state.bodies.insert(
             id,
             BodyRecord {
@@ -383,7 +383,7 @@ fn invalid(message: impl Into<String>) -> SmError {
 }
 
 fn tag_of(tag: Option<i64>) -> Option<EntityTag> {
-    tag.map(|tag| EntityTag::new(tag as u64))
+    tag.map(|tag| EntityTag::new(u64::try_from(tag).unwrap_or(0)))
 }
 
 /// What a body is, from its topology.
@@ -598,7 +598,7 @@ impl CadContext {
                 id_path(&id)
             )));
         }
-        state.clock += 1;
+        state.clock = state.clock.saturating_add(1);
         let opened_at = state.clock;
         state.frames.push(Frame {
             id: id.clone(),
@@ -680,7 +680,7 @@ impl CadContext {
             .started
             .iter()
             .position(|started| started == id)
-            .map(|at| at as u64)
+            .map(|at| u64::try_from(at).unwrap_or(u64::MAX))
     }
 
     pub fn feature(&self, id: &[String]) -> Option<FeatureRecord> {
@@ -747,9 +747,9 @@ impl CadContext {
         body: NewBody,
     ) -> Result<BodyId, SmError> {
         let mut state = self.state.borrow_mut();
-        state.clock += 1;
+        state.clock = state.clock.saturating_add(1);
         let created_at = state.clock;
-        state.next_body += 1;
+        state.next_body = state.next_body.saturating_add(1);
         let id = BodyId::from_u64(state.next_body);
         let (geometry, kind) = match body {
             NewBody::Point { position } => {
@@ -892,7 +892,7 @@ impl CadContext {
             Boolean::Difference => worked.brep.boolean_difference(cutter.brep),
             Boolean::Intersection => worked.brep.boolean_intersection(cutter.brep),
         };
-        state.clock += 1;
+        state.clock = state.clock.saturating_add(1);
         let touched = state.clock;
         let named = result.and_then(|()| {
             // SMLib is content to cut a body away entirely, or to find that
@@ -920,7 +920,7 @@ impl CadContext {
         }
         // Losing the body for good would be worse than leaving it.
         snapshot_for_change(&mut state, id).is_ok() && {
-            state.clock += 1;
+            state.clock = state.clock.saturating_add(1);
             state.bodies.remove(&id).is_some()
         }
     }
@@ -1011,7 +1011,9 @@ fn snapshot_for_change(state: &mut ContextState, id: BodyId) -> Result<(), SmErr
             return Err(invalid(format!("{id} is not in the context")));
         };
         let snapshot = BodySnapshot::of(body)?;
-        state.frames[at].snapshots.insert(id, snapshot);
+        if let Some(frame) = state.frames.get_mut(at) {
+            frame.snapshots.insert(id, snapshot);
+        }
     }
     Ok(())
 }
@@ -1040,7 +1042,7 @@ fn rescue_copy(state: &ContextState, id: BodyId) -> Result<BodySnapshot, SmError
 
 /// Name what an operation changed in a body, and mark the body changed.
 fn after_change(state: &mut ContextState, id: BodyId, by: &Id) -> Result<(), SmError> {
-    state.clock += 1;
+    state.clock = state.clock.saturating_add(1);
     let ContextState {
         bodies,
         creation,
@@ -1049,7 +1051,7 @@ fn after_change(state: &mut ContextState, id: BodyId, by: &Id) -> Result<(), SmE
         clock,
         ..
     } = state;
-    *clock += 1;
+    *clock = clock.saturating_add(1);
     let generation = *clock;
     let Some(body) = bodies.get_mut(&id) else {
         return Err(invalid(format!("{id} is not in the context")));
@@ -1095,7 +1097,7 @@ fn rollback(state: &mut ContextState) {
     let Some(frame) = state.frames.pop() else {
         return;
     };
-    state.clock += 1;
+    state.clock = state.clock.saturating_add(1);
     let generation = state.clock;
     for (id, snapshot) in frame.snapshots {
         state.bodies.insert(
@@ -1186,7 +1188,7 @@ fn name_body(
         .iter()
         .try_for_each(|&(kind, index, action)| -> Result<(), SmError> {
             if action.is_assign() {
-                let tag = action.tag().get() as i64;
+                let tag = i64::try_from(action.tag().get()).unwrap_or(i64::MAX);
                 match kind {
                     EntityKind::Face => brep.set_face_tag(index, tag),
                     EntityKind::Edge => brep.set_edge_tag(index, tag),

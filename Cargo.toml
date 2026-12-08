@@ -23,3 +23,19 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
 indexmap = "2"
+
+# "No panic" rule. Each crate opts in with `[lints] workspace = true`; the options
+# (test code may still panic) live in `clippy.toml`.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+todo = "deny"
+exit = "deny"
+as_conversions = "deny"
+string_slice = "deny"

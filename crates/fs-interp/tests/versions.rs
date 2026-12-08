@@ -2,6 +2,18 @@
 //! `@clampContextVersion` and the `asVersion` holdback, against the real
 //! `FeatureScriptVersionNumber` enum.
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 mod common;
 
 use common::{eval_in, flags, num, std_interp};

@@ -1,0 +1,10 @@
+# Clippy configuration for the FS2CAD workspace.
+#
+# The "no panic" lints themselves are enabled at `deny` in `[workspace.lints.clippy]`
+# (Cargo.toml). This file only carries their options: test code may still panic,
+# because an `unwrap()` in a test that fails is the desired failure mode.
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

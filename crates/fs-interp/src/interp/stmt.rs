@@ -7,6 +7,7 @@
 use super::Interp;
 use crate::env::Env;
 use crate::error::{Error, Flow, FlowResult};
+use crate::num::to_f64;
 use crate::value::Value;
 use fs_syntax::ast::{Block, ForInit, Stmt, StmtKind, VarDecl};
 use std::rc::Rc;
@@ -227,7 +228,7 @@ impl Interp {
                     Value::Array(a) => a
                         .iter()
                         .enumerate()
-                        .map(|(i, v)| (Value::Number(i as f64), v.clone()))
+                        .map(|(i, v)| (Value::Number(to_f64(i)), v.clone()))
                         .collect(),
                     Value::Map(m) => m.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
                     other => {
@@ -264,7 +265,7 @@ impl Interp {
                 }
                 Ok(true)
             }
-            _ => unreachable!("exec_loop called on a non-loop"),
+            _ => Err(Error::runtime("exec_loop called on a non-loop").into()),
         }
     }
 }

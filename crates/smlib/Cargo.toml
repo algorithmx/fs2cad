@@ -8,3 +8,6 @@ repository.workspace = true
 
 [dependencies]
 smlib-sys = { path = "../smlib-sys" }
+
+[lints]
+workspace = true

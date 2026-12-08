@@ -1,6 +1,18 @@
 //! Runs real standard-library code through the interpreter. Needs the std
 //! corpus (see fs-syntax/tests/corpus.rs for how it is located).
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 use fs_interp::{ErrorKind, Interp, StubKernel};
 use std::path::PathBuf;
 

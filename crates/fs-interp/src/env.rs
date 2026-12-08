@@ -200,7 +200,7 @@ impl ModuleEnv {
         }
         let mut out = Vec::new();
         let mut visited: HashSet<*const ModuleEnv> = HashSet::new();
-        visited.insert(self as *const _);
+        visited.insert(std::ptr::from_ref(self));
         if let Some(s) = self.globals.borrow().get(name) {
             if let Some(f) = s.value.as_function() {
                 out.extend(f.overloads.iter().cloned());
@@ -222,7 +222,7 @@ impl ModuleEnv {
         out: &mut Vec<Rc<Overload>>,
         visited: &mut HashSet<*const ModuleEnv>,
     ) {
-        if !visited.insert(self as *const _) {
+        if !visited.insert(std::ptr::from_ref(self)) {
             return;
         }
         if self.exports.borrow().contains(name) {

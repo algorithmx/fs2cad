@@ -21,6 +21,7 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use crate::env::{Env, ModuleEnv};
+use crate::num::{trunc_i64, trunc_usize};
 
 pub type Map = IndexMap<Value, Value>;
 pub type Array = Vec<Value>;
@@ -56,8 +57,8 @@ pub trait NativeValue: Any + fmt::Debug {
     /// Identity-based equality by default; override for value-like handles.
     fn eq_native(&self, other: &dyn NativeValue) -> bool {
         std::ptr::eq(
-            self.as_any() as *const _ as *const u8,
-            other.as_any() as *const _ as *const u8,
+            std::ptr::from_ref(self.as_any()).cast::<u8>(),
+            std::ptr::from_ref(other.as_any()).cast::<u8>(),
         )
     }
 }
@@ -77,8 +78,10 @@ pub struct EnumValue {
 }
 
 impl EnumValue {
+    /// The empty name for an index past the members, which no value built by
+    /// the interpreter has.
     pub fn name(&self) -> &str {
-        &self.def.members[self.index]
+        self.def.members.get(self.index).map_or("", String::as_str)
     }
 }
 
@@ -250,7 +253,7 @@ impl Value {
             Value::EnumType(e) => format!("enum {}", e.name),
             Value::Type(t) => format!("type {}", t.name),
             Value::Native(n) => n.type_name().to_string(),
-            Value::Tagged(..) => unreachable!(),
+            Value::Tagged(_, inner) => inner.type_name(),
         }
     }
 
@@ -263,7 +266,7 @@ impl Value {
                 if i.fract() != 0.0 || i < 0.0 {
                     return None;
                 }
-                a.get(i as usize).cloned()
+                a.get(trunc_usize(i)).cloned()
             }
             _ => None,
         }
@@ -311,7 +314,7 @@ fn rank(v: &Value) -> u8 {
         Type(_) => 9,
         Native(_) => 10,
         Function(_) => 11,
-        Tagged(..) => unreachable!(),
+        Tagged(_, inner) => rank(inner),
     }
 }
 
@@ -326,7 +329,10 @@ fn number_cmp(a: f64, b: f64) -> Ordering {
 }
 
 fn address_cmp<T: ?Sized>(a: &Rc<T>, b: &Rc<T>) -> Ordering {
-    (Rc::as_ptr(a) as *const u8 as usize).cmp(&(Rc::as_ptr(b) as *const u8 as usize))
+    Rc::as_ptr(a)
+        .cast::<u8>()
+        .addr()
+        .cmp(&Rc::as_ptr(b).cast::<u8>().addr())
 }
 
 /// Named things declared in a module (an enum, a type): by module, then name.
@@ -381,7 +387,9 @@ impl Ord for Value {
                 declared_cmp(&x.module, &x.name, &y.module, &y.name).then_with(|| address_cmp(x, y))
             }
             (Native(x), Native(y)) => address_cmp(x, y),
-            _ => unreachable!("values of different ranks compare by rank"),
+            // Equal ranks are always one of the pairs above; `untagged`
+            // leaves no tagged value to fall through.
+            _ => Ordering::Equal,
         })
     }
 }
@@ -475,17 +483,17 @@ impl Hash for Value {
                 }
                 acc.hash(state)
             }
-            Box(b) => (Rc::as_ptr(b) as usize).hash(state),
-            Function(f) => (Rc::as_ptr(f) as usize).hash(state),
+            Box(b) => Rc::as_ptr(b).addr().hash(state),
+            Function(f) => Rc::as_ptr(f).addr().hash(state),
             Enum(e) => {
                 6u8.hash(state);
-                (Rc::as_ptr(&e.def) as usize).hash(state);
+                Rc::as_ptr(&e.def).addr().hash(state);
                 e.index.hash(state)
             }
-            EnumType(e) => (Rc::as_ptr(e) as usize).hash(state),
-            Type(t) => (Rc::as_ptr(t) as usize).hash(state),
-            Native(n) => (Rc::as_ptr(n) as *const u8 as usize).hash(state),
-            Tagged(..) => unreachable!(),
+            EnumType(e) => Rc::as_ptr(e).addr().hash(state),
+            Type(t) => Rc::as_ptr(t).addr().hash(state),
+            Native(n) => Rc::as_ptr(n).cast::<u8>().addr().hash(state),
+            Tagged(_, inner) => inner.hash(state),
         }
     }
 }
@@ -504,7 +512,7 @@ pub fn format_number(n: f64) -> String {
             "-inf".into()
         }
     } else if n.fract() == 0.0 && n.abs() < 1e15 {
-        format!("{}", n as i64)
+        format!("{}", trunc_i64(n))
     } else {
         format!("{n}")
     }

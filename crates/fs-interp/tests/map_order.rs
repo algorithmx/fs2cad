@@ -1,6 +1,18 @@
 //! Maps iterate in key order, under the total order on FeatureScript values
 //! (Onshape, "Equality and ordering"), not in insertion order.
 
+// Test crate: helper functions may panic and index like the `#[test]` functions
+// that `clippy.toml` exempts.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::indexing_slicing
+    )
+)]
+
 mod common;
 
 use common::{eval_in, num, std_dir, std_interp, strings};
@@ -55,9 +67,9 @@ fn std_keys_values_and_first_follow_key_order() {
             .as_array()
             .unwrap()
             .iter()
-            .map(|v| num(v) as i64)
+            .map(num)
             .collect::<Vec<_>>(),
-        [1, 3, 2]
+        [1.0, 3.0, 2.0]
     );
     assert_eq!(
         num(&eval_in(&mut i, m, "first({ \"b\" : 1, \"a\" : 2 })")),

@@ -524,7 +524,7 @@ impl Expr {
     pub fn desugar_pipe(&self) -> Expr {
         if let ExprKind::Pipe { receiver, call } = &self.kind {
             if let ExprKind::Call { callee, args } = &call.kind {
-                let mut new_args = Vec::with_capacity(args.len() + 1);
+                let mut new_args = Vec::with_capacity(args.len().saturating_add(1));
                 new_args.push((**receiver).clone());
                 new_args.extend(args.iter().cloned());
                 return Expr {
