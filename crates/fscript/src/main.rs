@@ -7,6 +7,9 @@
 //! fscript stats <path>...          summarize declarations across files
 //! fscript eval --std <dir> [-m module.fs] <expr>   evaluate an expression against the std library
 //! fscript std-check --std <dir> [--verbose]        load the std library, evaluate every constant
+//! fscript build <input.json | main.fs> --out <dir> build geometry in isolated workers
+//! fscript worker [--job <spec.json>]               execute one worker job
+//! fscript diff <ours.json> <ref.json>              compare all verification metrics
 //! ```
 
 use fs_syntax::ast::{ItemKind, Module};
@@ -31,6 +34,15 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let rest = args.get(1..).unwrap_or(&[]);
+    if cmd == "worker" {
+        return worker_command(rest);
+    }
+    if cmd == "build" {
+        if rest.iter().any(|arg| arg.ends_with(".json")) {
+            return manifest_build_command(rest);
+        }
+        return legacy_build_command(rest);
+    }
     let result = match cmd.as_str() {
         "check" => check(rest),
         "dump" => dump(rest),
@@ -38,7 +50,6 @@ fn main() -> ExitCode {
         "stats" => stats(rest),
         "eval" => eval(rest),
         "std-check" => std_check(rest),
-        "build" => build(rest),
         "diff" => diff(rest),
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
@@ -71,12 +82,13 @@ const USAGE: &str = "usage:
   fscript build --smb <file>[:<name>]... --out <dir> [--step] [--stl] [--report]
                                    [--reproducible] [--keep-smb] [--smlib2step <bin>]
                                    export .smb bodies to STEP AP242, binary STL and report.json
+  fscript build <input.json | main.fs> --out <dir> [--std <dir>] [--config <name|all>]
+                                   [--step] [--stl] [--gltf] [--report] [--reproducible] [--jobs <N>]
   fscript build --fs <main.fs> --std <dir> [--name <name>] --out <dir> [--step] [--stl]
-                                   [--report] [--reproducible] [--keep-smb] [--smlib2step <bin>]
-                                   run a FeatureScript build(context) on the kernel and export
-                                   every solid body it makes
-  fscript diff <ours.json> <ref.json> [--step <ours.step>] [--smlib2step <bin>]
-                                   compare reports within PLAN §5 tolerances (exit 1 on failure)";
+                                   [--gltf] [--report] [--reproducible] [--keep-smb] [--smlib2step <bin>]
+  fscript worker [--job <spec.json>] read one worker job from a file or stdin
+  fscript diff <ours.json> <ref.json> [--step <ours.step>] [--stl-ours <a> --stl-ref <b>]
+                                   [--json <out.json>] [--html <out.html>] [--smlib2step <bin>]" ;
 
 /// A `usize` as an `f64`, rounded to nearest like the `as` cast.
 fn to_f64(n: usize) -> f64 {
@@ -409,6 +421,7 @@ fn build(args: &[String]) -> std::io::Result<bool> {
     let mut tool: Option<PathBuf> = None;
     let mut do_step = false;
     let mut do_stl = false;
+    let mut do_gltf = false;
     let mut do_report = false;
     let mut reproducible = false;
     let mut keep_smb = false;
@@ -486,6 +499,10 @@ fn build(args: &[String]) -> std::io::Result<bool> {
                 do_stl = true;
                 i = i.saturating_add(1);
             }
+            "--gltf" => {
+                do_gltf = true;
+                i = i.saturating_add(1);
+            }
             "--report" => {
                 do_report = true;
                 i = i.saturating_add(1);
@@ -496,6 +513,10 @@ fn build(args: &[String]) -> std::io::Result<bool> {
             }
             "--keep-smb" => {
                 keep_smb = true;
+                i = i.saturating_add(1);
+            }
+            other if other.ends_with(".fs") && fs_main.is_none() && smb_inputs.is_empty() => {
+                fs_main = Some(PathBuf::from(other));
                 i = i.saturating_add(1);
             }
             other => {
@@ -517,8 +538,8 @@ fn build(args: &[String]) -> std::io::Result<bool> {
         eprintln!("build: --fs needs --std <dir> (a checkout of the Onshape std library)");
         return Ok(false);
     }
-    if !do_step && !do_stl && !do_report {
-        eprintln!("build: nothing to do; pass --step, --stl and/or --report");
+    if !do_step && !do_stl && !do_gltf && !do_report {
+        eprintln!("build: nothing to do; pass --step, --stl, --gltf and/or --report");
         return Ok(false);
     }
     let Some(out_dir) = out_dir else {
@@ -550,6 +571,7 @@ fn build(args: &[String]) -> std::io::Result<bool> {
             tool.as_deref(),
             do_step,
             do_stl,
+            do_gltf,
             do_report,
         )
         .map_err(std::io::Error::other);
@@ -567,6 +589,15 @@ fn build(args: &[String]) -> std::io::Result<bool> {
         }
         if do_stl {
             let exporter = fs_export::StlExporter;
+            for artifact in exporter
+                .export(&mut brep, name, &out_dir, &opts)
+                .map_err(io_other)?
+            {
+                println!("{name}: {}", artifact_name(&artifact));
+            }
+        }
+        if do_gltf {
+            let exporter = fs_export::GltfExporter::default();
             for artifact in exporter
                 .export(&mut brep, name, &out_dir, &opts)
                 .map_err(io_other)?
@@ -600,6 +631,7 @@ fn build_fs(
     tool: Option<&Path>,
     do_step: bool,
     do_stl: bool,
+    do_gltf: bool,
     do_report: bool,
 ) -> Result<bool, String> {
     use fs_export::BrepExporter;
@@ -670,6 +702,15 @@ fn build_fs(
                 println!("{part_name}: {}", artifact_name(&artifact));
             }
         }
+        if do_gltf {
+            let exporter = fs_export::GltfExporter::default();
+            for artifact in exporter
+                .export(&mut brep, &part_name, out_dir, opts)
+                .map_err(|e| e.to_string())?
+            {
+                println!("{part_name}: {}", artifact_name(&artifact));
+            }
+        }
         if do_report {
             let part = fs_export::PartReport::from_brep(&mut brep, &part_name, 1.0e-6)
                 .map_err(|e| e.to_string())?;
@@ -686,6 +727,7 @@ fn build_fs(
             parts,
             features: Vec::new(),
             stubs_used: kernel.stubs_used().into_iter().collect(),
+            variables: BTreeMap::new(),
         };
         let path = out_dir.join(format!("{name}.report.json"));
         report.write(&path).map_err(|e| e.to_string())?;
@@ -694,10 +736,239 @@ fn build_fs(
     Ok(true)
 }
 
+fn legacy_build_command(args: &[String]) -> ExitCode {
+    match build(args) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(3),
+        Err(error) => {
+            let code = if error.kind() == std::io::ErrorKind::Other {
+                2
+            } else {
+                3
+            };
+            eprintln!("error: {error}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+fn manifest_build_command(args: &[String]) -> ExitCode {
+    match build_manifest(args) {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+fn build_manifest(args: &[String]) -> fs_driver::Result<u8> {
+    use fs_driver::schema::OutputFormat;
+
+    let mut input = None;
+    let mut out_dir = None;
+    let mut std_dir = None;
+    let mut configuration = None;
+    let mut name = None;
+    let mut tool = None;
+    let mut jobs = 1_usize;
+    let mut formats = Vec::new();
+    let mut reproducible = false;
+    let mut keep_smb = false;
+    let mut i = 0_usize;
+    while i < args.len() {
+        let Some(argument) = args.get(i).map(String::as_str) else {
+            break;
+        };
+        let value = |flag: &str| -> fs_driver::Result<String> {
+            args.get(i.saturating_add(1))
+                .cloned()
+                .ok_or_else(|| fs_driver::DriverError::input(format!("{flag} needs a value")))
+        };
+        match argument {
+            "--out" => {
+                out_dir = Some(PathBuf::from(value("--out")?));
+                i = i.saturating_add(2);
+            }
+            "--std" => {
+                std_dir = Some(PathBuf::from(value("--std")?));
+                i = i.saturating_add(2);
+            }
+            "--config" => {
+                configuration = Some(value("--config")?);
+                i = i.saturating_add(2);
+            }
+            "--name" => {
+                name = Some(value("--name")?);
+                i = i.saturating_add(2);
+            }
+            "--jobs" => {
+                jobs = value("--jobs")?.parse().map_err(|_| {
+                    fs_driver::DriverError::input("--jobs must be a positive integer")
+                })?;
+                if jobs == 0 {
+                    return Err(fs_driver::DriverError::input(
+                        "--jobs must be a positive integer",
+                    ));
+                }
+                i = i.saturating_add(2);
+            }
+            "--smlib2step" => {
+                tool = Some(PathBuf::from(value("--smlib2step")?));
+                i = i.saturating_add(2);
+            }
+            "--step" => {
+                formats.push(OutputFormat::Step);
+                i = i.saturating_add(1);
+            }
+            "--stl" => {
+                formats.push(OutputFormat::Stl);
+                i = i.saturating_add(1);
+            }
+            "--gltf" => {
+                formats.push(OutputFormat::Gltf);
+                i = i.saturating_add(1);
+            }
+            "--report" => {
+                formats.push(OutputFormat::Report);
+                i = i.saturating_add(1);
+            }
+            "--reproducible" => {
+                reproducible = true;
+                i = i.saturating_add(1);
+            }
+            "--keep-smb" => {
+                keep_smb = true;
+                i = i.saturating_add(1);
+            }
+            other if other.ends_with(".json") && input.is_none() => {
+                input = Some(PathBuf::from(other));
+                i = i.saturating_add(1);
+            }
+            other => {
+                return Err(fs_driver::DriverError::input(format!(
+                    "build: unknown argument `{other}`"
+                )))
+            }
+        }
+    }
+    let input = input.ok_or_else(|| fs_driver::DriverError::input("build: expected input.json"))?;
+    let out_dir =
+        out_dir.ok_or_else(|| fs_driver::DriverError::input("build: --out is required"))?;
+    let std_dir = std_dir
+        .or_else(|| std::env::var_os("FS_STD_DIR").map(PathBuf::from))
+        .or_else(|| std::env::var_os("FS_STD_CORPUS").map(PathBuf::from))
+        .ok_or_else(|| fs_driver::DriverError::input("build: --std is required"))?;
+    let base_dir = input
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let manifest = fs_driver::Manifest::read(&input)?;
+    let resolved = match configuration {
+        Some(selection) => fs_driver::schema::expand_configurations(&manifest, &selection)?,
+        None => fs_driver::schema::default_jobs(&manifest)?,
+    };
+    let multiple = resolved.len() > 1;
+    let specs = resolved
+        .into_iter()
+        .map(|job| {
+            let mut manifest = job.manifest;
+            if !formats.is_empty() {
+                manifest.outputs.formats = formats.clone();
+            }
+            manifest.outputs.reproducible |= reproducible;
+            let out_dir = if multiple {
+                out_dir.join(&job.name)
+            } else {
+                out_dir.clone()
+            };
+            fs_driver::runner::JobSpec {
+                manifest,
+                std_dir: std_dir.clone(),
+                base_dir: base_dir.clone(),
+                out_dir,
+                name: name.clone(),
+                configuration: job.name,
+                keep_smb,
+                smlib2step: tool.clone(),
+            }
+        })
+        .collect();
+    let executable = std::env::current_exe()
+        .map_err(|error| fs_driver::DriverError::worker(error.to_string()))?;
+    let results = fs_driver::worker::WorkerPool::new(executable, jobs).run(specs)?;
+    let mut code = 0_u8;
+    for result in results {
+        if let Some(error) = &result.error {
+            eprintln!("{}: {error}", result.configuration);
+        }
+        for artifact in &result.artifacts {
+            println!("{}: {}", result.configuration, artifact.display());
+        }
+        code = code.max(match result.code {
+            4 => 4,
+            3 if code != 4 => 3,
+            2 if code == 0 => 2,
+            _ => 0,
+        });
+    }
+    Ok(code)
+}
+
+fn worker_command(args: &[String]) -> ExitCode {
+    let outcome = (|| -> fs_driver::Result<fs_driver::runner::JobResult> {
+        let mut job_path = None;
+        let mut i = 0_usize;
+        while i < args.len() {
+            match args.get(i).map(String::as_str) {
+                Some("--job") => {
+                    job_path = args.get(i.saturating_add(1)).map(PathBuf::from);
+                    if job_path.is_none() {
+                        return Err(fs_driver::DriverError::input("worker: --job needs a file"));
+                    }
+                    i = i.saturating_add(2);
+                }
+                Some(other) => {
+                    return Err(fs_driver::DriverError::input(format!(
+                        "worker: unknown argument `{other}`"
+                    )))
+                }
+                None => break,
+            }
+        }
+        let text = match job_path {
+            Some(path) => std::fs::read_to_string(path)?,
+            None => {
+                let mut text = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+                text
+            }
+        };
+        let spec: fs_driver::runner::JobSpec = serde_json::from_str(&text)?;
+        fs_driver::runner::run_job(&spec)
+    })();
+    let result = match outcome {
+        Ok(result) => result,
+        Err(error) => {
+            fs_driver::runner::JobResult::failed("default", error.exit_code(), error.to_string())
+        }
+    };
+    let code = result.code;
+    match serde_json::to_string(&result) {
+        Ok(json) => println!("{json}"),
+        Err(error) => {
+            eprintln!("worker: cannot serialize result: {error}");
+            return ExitCode::from(3);
+        }
+    }
+    ExitCode::from(code)
+}
+
 fn artifact_name(artifact: &fs_export::Artifact) -> String {
     match artifact {
         fs_export::Artifact::Step(p) => format!("STEP {}", p.display()),
         fs_export::Artifact::Stl(p) => format!("STL {}", p.display()),
+        fs_export::Artifact::Gltf(p) => format!("GLTF {}", p.display()),
         fs_export::Artifact::Smb(p) => format!("SMB {}", p.display()),
         fs_export::Artifact::Report(p) => format!("REPORT {}", p.display()),
     }
@@ -706,19 +977,28 @@ fn artifact_name(artifact: &fs_export::Artifact) -> String {
 fn diff(args: &[String]) -> std::io::Result<bool> {
     let mut positionals: Vec<String> = Vec::new();
     let mut step_path: Option<PathBuf> = None;
+    let mut stl_ours: Option<PathBuf> = None;
+    let mut stl_reference: Option<PathBuf> = None;
+    let mut json_path: Option<PathBuf> = None;
+    let mut html_path: Option<PathBuf> = None;
     let mut i = 0_usize;
     while i < args.len() {
         let Some(arg) = args.get(i).map(String::as_str) else {
             break;
         };
-        match arg {
-            "--step" => {
-                let Some(v) = args.get(i.saturating_add(1)) else {
-                    eprintln!("diff: --step needs a path");
+        let target = match arg {
+            "--step" => &mut step_path,
+            "--stl-ours" => &mut stl_ours,
+            "--stl-ref" => &mut stl_reference,
+            "--json" => &mut json_path,
+            "--html" => &mut html_path,
+            "--smlib2step" => {
+                if args.get(i.saturating_add(1)).is_none() {
+                    eprintln!("diff: --smlib2step needs a path");
                     return Ok(false);
-                };
-                step_path = Some(PathBuf::from(v));
+                }
                 i = i.saturating_add(2);
+                continue;
             }
             f if f.starts_with('-') => {
                 eprintln!("diff: unknown argument `{f}`");
@@ -727,53 +1007,66 @@ fn diff(args: &[String]) -> std::io::Result<bool> {
             other => {
                 positionals.push(other.to_string());
                 i = i.saturating_add(1);
+                continue;
             }
-        }
+        };
+        let Some(value) = args.get(i.saturating_add(1)) else {
+            eprintln!("diff: {arg} needs a path");
+            return Ok(false);
+        };
+        *target = Some(PathBuf::from(value));
+        i = i.saturating_add(2);
+    }
+    if positionals.len() != 2 {
+        eprintln!("diff: expected <ours.json> <ref.json>");
+        return Ok(false);
+    }
+    if stl_ours.is_some() != stl_reference.is_some() {
+        eprintln!("diff: --stl-ours and --stl-ref must be supplied together");
+        return Ok(false);
     }
     let (Some(ours_path), Some(ref_path)) = (positionals.first(), positionals.get(1)) else {
-        eprintln!("diff: expected <ours.json> <ref.json>");
         return Ok(false);
     };
     let ours = fs_export::Report::read(Path::new(ours_path)).map_err(io_other)?;
     let reference = fs_export::Report::read(Path::new(ref_path)).map_err(io_other)?;
     let tol = fs_verify::Tolerances::default();
-    let mut all_ok = true;
+    let mut findings = fs_verify::compare_reports(&ours, &reference, &tol);
     for part in &ours.parts {
         let Some(ref_part) = reference.parts.iter().find(|p| p.name == part.name) else {
-            println!("part {}: FAIL — no reference part of that name", part.name);
-            all_ok = false;
             continue;
         };
-        for finding in fs_verify::compare_parts(part, ref_part, &tol) {
-            println!(
-                "{} {:>20}: ours={:.9e} ref={:.9e} tol={:.1e} {}",
-                part.name,
-                finding.metric,
-                finding.ours,
-                finding.reference,
-                finding.tolerance,
-                if finding.ok { "OK" } else { "FAIL" }
-            );
-            if !finding.ok {
-                all_ok = false;
-            }
-        }
         if let Some(step) = &step_path {
-            for finding in fs_verify::verify_step_against(step, ref_part, &tol).map_err(io_other)? {
-                println!(
-                    "{} {:>20}: ours={:.9e} ref={:.9e} tol={:.1e} {}",
-                    part.name,
-                    finding.metric,
-                    finding.ours,
-                    finding.reference,
-                    finding.tolerance,
-                    if finding.ok { "OK" } else { "FAIL" }
-                );
-                if !finding.ok {
-                    all_ok = false;
-                }
-            }
+            findings
+                .extend(fs_verify::verify_step_against(step, ref_part, &tol).map_err(io_other)?);
         }
     }
-    Ok(all_ok)
+    if let (Some(ours_path), Some(reference_path)) = (&stl_ours, &stl_reference) {
+        let ours_mesh = fs_verify::read_binary_stl(ours_path).map_err(io_other)?;
+        let reference_mesh = fs_verify::read_binary_stl(reference_path).map_err(io_other)?;
+        let free_form = ours.parts.iter().any(|part| part.bspline_faces > 0);
+        findings.push(
+            fs_verify::compare_meshes(&ours_mesh, &reference_mesh, free_form, &tol)
+                .map_err(io_other)?,
+        );
+    }
+    for finding in &findings {
+        println!(
+            "{:>32}: ours={:.9e} ref={:.9e} tol={:.1e} {} {}",
+            finding.metric,
+            finding.ours,
+            finding.reference,
+            finding.tolerance,
+            if finding.ok { "OK" } else { "FAIL" },
+            finding.detail
+        );
+    }
+    let report = fs_verify::DiffReport::new(findings);
+    if let Some(path) = json_path {
+        fs_verify::write_json_report(&path, &report).map_err(io_other)?;
+    }
+    if let Some(path) = html_path {
+        fs_verify::write_html_report(&path, &report).map_err(io_other)?;
+    }
+    Ok(report.ok)
 }

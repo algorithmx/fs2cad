@@ -1,7 +1,7 @@
 //! `report.json` schema (PLAN §3.5): per-part exact volume, area, centroid,
 //! inertia tensor, tight bounding box, F/E/V counts, analytic face-type
-//! histogram, B-spline face count. Feature records and the stub ledger are
-//! filled by the M0.G driver; M0.5 delivers the geometry side.
+//! histogram, and B-spline face count. M1.7 adds logical/raw topology,
+//! variables, computed parameters, feature diagnostics, and the stub ledger.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -24,6 +24,8 @@ pub struct Report {
     pub parts: Vec<PartReport>,
     pub features: Vec<FeatureReport>,
     pub stubs_used: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub variables: BTreeMap<String, serde_json::Value>,
 }
 
 impl Report {
@@ -33,6 +35,7 @@ impl Report {
             parts: Vec::new(),
             features: Vec::new(),
             stubs_used: BTreeMap::new(),
+            variables: BTreeMap::new(),
         }
     }
 
@@ -60,11 +63,23 @@ pub struct PartReport {
     pub moments_of_inertia: [f64; 3],
     pub products_of_inertia: [f64; 3],
     pub bbox: BBoxReport,
-    /// Raw SMLib topology counts. Seam/pole normalization (ADR-004) lives in
-    /// the kernel's `LogicalTopologyView` and joins the report with M0.G.
+    /// Legacy raw SMLib topology counts, preserved for M0 report compatibility.
+    /// M1.7 drivers also populate the optional logical and explicitly raw fields.
     pub faces: u32,
     pub edges: u32,
     pub vertices: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_faces: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_edges: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_vertices: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_faces: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_edges: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_vertices: Option<u32>,
     /// Analytic face-type histogram: exact for analytic faces (PLAN §5).
     pub face_kinds: BTreeMap<String, u32>,
     pub bspline_faces: u32,
@@ -119,10 +134,30 @@ impl PartReport {
             faces: to_u32(snap.faces.len(), "face count")?,
             edges: to_u32(snap.edges.len(), "edge count")?,
             vertices: to_u32(snap.vertices.len(), "vertex count")?,
+            logical_faces: None,
+            logical_edges: None,
+            logical_vertices: None,
+            raw_faces: None,
+            raw_edges: None,
+            raw_vertices: None,
             face_kinds,
             bspline_faces,
             is_manifold_solid: snap.is_manifold_solid,
         })
+    }
+}
+
+impl PartReport {
+    pub fn logical_face_count(&self) -> u32 {
+        self.logical_faces.unwrap_or(self.faces)
+    }
+
+    pub fn logical_edge_count(&self) -> u32 {
+        self.logical_edges.unwrap_or(self.edges)
+    }
+
+    pub fn logical_vertex_count(&self) -> u32 {
+        self.logical_vertices.unwrap_or(self.vertices)
     }
 }
 
@@ -132,7 +167,7 @@ pub struct BBoxReport {
     pub max: [f64; 3],
 }
 
-/// Per-feature diagnostics; empty until the M0.G driver wires the kernel in.
+/// Per-feature status, error, computed-parameter, and stack diagnostics.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FeatureReport {
     pub feature_id: String,
@@ -142,6 +177,8 @@ pub struct FeatureReport {
     pub message: Option<String>,
     pub fs_stack: Vec<String>,
     pub error_entities: Vec<String>,
+    #[serde(default)]
+    pub computed_parameters: BTreeMap<String, serde_json::Value>,
 }
 
 /// `report.json` exporter: measures the body and writes one report file.
@@ -150,6 +187,7 @@ pub struct ReportExporter {
     pub relative_accuracy: f64,
     pub features: Vec<FeatureReport>,
     pub stubs_used: BTreeMap<String, u64>,
+    pub variables: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for ReportExporter {
@@ -158,6 +196,7 @@ impl Default for ReportExporter {
             relative_accuracy: 1.0e-6,
             features: Vec::new(),
             stubs_used: BTreeMap::new(),
+            variables: BTreeMap::new(),
         }
     }
 }
@@ -176,6 +215,7 @@ impl BrepExporter for ReportExporter {
             parts: vec![part],
             features: self.features.clone(),
             stubs_used: self.stubs_used.clone(),
+            variables: self.variables.clone(),
         };
         let path = out_dir.join(format!("{name}.report.json"));
         report.write(&path)?;

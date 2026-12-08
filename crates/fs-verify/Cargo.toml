@@ -10,6 +10,7 @@ repository.workspace = true
 fs-export = { path = "../fs-export" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+smlib = { path = "../smlib" }
 
 [lints]
 workspace = true
@@ -17,4 +18,3 @@ workspace = true
 [dev-dependencies]
 fs-interp = { path = "../fs-interp" }
 fs-kernel = { path = "../fs-kernel" }
-smlib = { path = "../smlib" }

@@ -4,9 +4,9 @@
 //! routes `.smb` through an out-of-process `smlib2step` helper (M0–M1), with an
 //! M2.7 decision gate for an optional LGPL-free pure-Rust AP242 writer.
 //!
-//! M0.5 delivers: the binary STL writer ([`stl`]), the `report.json` schema
-//! ([`report`]), the `smlib2step` driver ([`step`]), and the [`BrepExporter`]
-//! seam the M0.G driver plugs bodies into.
+//! Exporters include binary STL ([`stl`]), deterministic glTF 2.0 GLB
+//! ([`gltf`]), `report.json` ([`report`]), and the `smlib2step` driver
+//! ([`step`]), all behind the [`BrepExporter`] seam.
 
 #![cfg_attr(
     test,
@@ -18,6 +18,7 @@
     )
 )]
 
+pub mod gltf;
 pub mod report;
 pub mod step;
 pub mod stl;
@@ -26,7 +27,8 @@ use std::path::{Path, PathBuf};
 
 use smlib::SmBrep;
 
-pub use report::{PartReport, Report};
+pub use gltf::GltfExporter;
+pub use report::{BBoxReport, FeatureReport, PartReport, Report};
 pub use step::{verify_step_roundtrip, StepExporter, StepVerification};
 pub use stl::StlExporter;
 
@@ -41,6 +43,7 @@ pub(crate) fn widen(v: u32) -> usize {
 pub enum Artifact {
     Step(PathBuf),
     Stl(PathBuf),
+    Gltf(PathBuf),
     Smb(PathBuf),
     Report(PathBuf),
 }

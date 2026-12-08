@@ -220,6 +220,7 @@ fn report_and_diff_engine_flag_a_volume_mismatch() {
         parts: vec![reference.clone()],
         features: Vec::new(),
         stubs_used: Default::default(),
+        variables: Default::default(),
     };
     report.write(&path).expect("write report");
     let back = fs_export::Report::read(&path).expect("read report");
