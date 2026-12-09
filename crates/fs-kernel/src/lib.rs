@@ -24,12 +24,14 @@
 //! (`BuiltinResult::NotHandled`), which raises `Unimplemented`: an error
 //! `try` cannot swallow. It is counted in [`CadKernel::unhandled`].
 
+pub mod attrs;
 pub mod context;
 pub mod errors;
 mod eval;
 pub mod naming;
 mod num;
 mod ops;
+pub mod patterns;
 pub mod query;
 pub mod sketch;
 pub mod stubs;
@@ -85,6 +87,8 @@ pub struct CadKernel {
     stubs_used: RefCell<BTreeMap<String, u64>>,
     /// Messages logged by `@report`, in call order.
     reports: RefCell<Vec<DiagnosticReport>>,
+    /// Monotonic clocks started by `@startTimer`, by their std timer name.
+    timers: RefCell<BTreeMap<String, std::time::Instant>>,
 }
 
 impl Default for CadKernel {
@@ -95,6 +99,7 @@ impl Default for CadKernel {
             unhandled: RefCell::new(BTreeMap::new()),
             stubs_used: RefCell::new(BTreeMap::new()),
             reports: RefCell::new(Vec::new()),
+            timers: RefCell::new(BTreeMap::new()),
         }
     }
 }
@@ -162,6 +167,25 @@ impl CadKernel {
         BuiltinResult::Value(Value::Undefined)
     }
 
+    fn start_timer(&self, args: &[Value]) -> BuiltinResult {
+        let name = match args.first() {
+            Some(name) => match name.as_str() {
+                Some(name) => name.to_string(),
+                None => return BuiltinResult::Error("@startTimer expects a string".into()),
+            },
+            None => String::new(),
+        };
+        self.timers
+            .borrow_mut()
+            .insert(name, std::time::Instant::now());
+        BuiltinResult::Value(Value::Undefined)
+    }
+
+    /// Elapsed time on a timer started by `@startTimer`.
+    pub fn timer_elapsed(&self, name: &str) -> Option<std::time::Duration> {
+        self.timers.borrow().get(name).map(|start| start.elapsed())
+    }
+
     /// Run a query resolver over `context`. Each stub its answer rests on is
     /// counted in [`CadKernel::stubs_used`].
     pub(crate) fn with_resolver<T>(
@@ -193,14 +217,13 @@ impl CadKernel {
         Some(match stub.answer {
             Answer::Nothing => BuiltinResult::Value(Value::Undefined),
             Answer::No => BuiltinResult::Value(Value::Bool(false)),
-            Answer::IdentityTransform => BuiltinResult::Value(identity_transform()),
             Answer::EmptyArray => BuiltinResult::Value(Value::array(Vec::new())),
             Answer::EmptyMap => BuiltinResult::Value(Value::empty_map()),
             // Those are answers to queries, which the resolver gives: no
             // builtin stub carries one, so this arm is dead until one is
             // registered — it would then answer nothing here, and a builtin
             // stub like that must be given its answer instead.
-            Answer::Absent | Answer::Pass => BuiltinResult::NotHandled,
+            Answer::Absent | Answer::Pass | Answer::IdentityTransform => BuiltinResult::NotHandled,
         })
     }
 
@@ -539,13 +562,16 @@ impl CadKernel {
             | "@recordQuery"
             | "@clearFeatureStatus" => self.feature_record(name, args, host),
             "@report" => self.report(args),
+            "@startTimer" => self.start_timer(args),
             "@opPoint" | "@opPlane" | "@opSphere" => self.operation(name, args, host),
             "@transientIdToString" => Self::transient_id_to_string(args),
             // A stub's answer; then what is drawn on a sketch, what changes
             // the bodies, what a query comes to.
             other => {
                 let found = self.stubbed(other).or_else(|| {
-                    sketch::builtin(other, args)
+                    attrs::builtin(self, other, args)
+                        .or_else(|| patterns::builtin(self, other, args))
+                        .or_else(|| sketch::builtin(other, args))
                         .or_else(|| ops::builtin(self, other, args))
                         .or_else(|| eval::builtin(self, other, args, host))
                 });
@@ -631,29 +657,6 @@ pub(crate) fn member_name(value: &Value) -> Option<String> {
         Value::Str(name) => Some(name.to_string()),
         _ => None,
     }
-}
-
-/// The transform that changes nothing, as a pattern's transforms are
-/// returned: unitless, for the standard library to turn into a `Transform`
-/// (`transformFromBuiltin`).
-fn identity_transform() -> Value {
-    let row = |x: f64, y: f64, z: f64| Value::array(vec![x.into(), y.into(), z.into()]);
-    let mut transform = Map::new();
-    map_insert(
-        &mut transform,
-        Value::from("linear"),
-        Value::array(vec![
-            row(1.0, 0.0, 0.0),
-            row(0.0, 1.0, 0.0),
-            row(0.0, 0.0, 1.0),
-        ]),
-    );
-    map_insert(
-        &mut transform,
-        Value::from("translation"),
-        row(0.0, 0.0, 0.0),
-    );
-    Value::map(transform)
 }
 
 /// The side of a construction plane of the usual size, as

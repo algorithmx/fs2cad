@@ -21,9 +21,9 @@
 //!
 //! Rolling back puts every copied body back under its own [`BodyId`] with its
 //! own tags, drops the bodies made since, and undoes the changes to the
-//! creation index. What a feature recorded about itself (its status,
-//! computed parameters, recorded queries) stays, as in Onshape: only the
-//! geometry is rolled back.
+//! creation index and the attribute/property/variable/pattern metadata. What a
+//! feature recorded about itself (its status, computed parameters, recorded
+//! queries) stays, as in Onshape.
 
 use std::any::Any;
 use std::cell::{Cell, RefCell};
@@ -416,6 +416,7 @@ struct Frame {
     snapshots: BTreeMap<BodyId, BodySnapshot>,
     /// Changes to the creation index, oldest first.
     undo: Vec<CreationUndo>,
+    metadata: Metadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,6 +554,14 @@ impl BodyRecord {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Metadata {
+    pub attributes: crate::attrs::AttributeStore,
+    pub properties: crate::attrs::PropertyStore,
+    pub variables: crate::attrs::VariableStore,
+    pub patterns: crate::patterns::PatternStore,
+}
+
 struct ContextState {
     bodies: BTreeMap<BodyId, BodyRecord>,
     /// Counts changes to the context.
@@ -567,6 +576,7 @@ struct ContextState {
     /// Feature ids in the order they were first started.
     started: Vec<Id>,
     features: BTreeMap<Id, FeatureRecord>,
+    metadata: Metadata,
 }
 
 /// The `Context` of FeatureScript: everything a part studio holds.
@@ -649,6 +659,7 @@ impl CadContext {
                 frames: Vec::new(),
                 started: Vec::new(),
                 features: BTreeMap::new(),
+                metadata: Metadata::default(),
             }),
             self_ref: RefCell::new(Weak::new()),
         }
@@ -961,6 +972,58 @@ impl CadContext {
     }
 
     // ------------------------------------------------------------------
+    // Metadata
+    // ------------------------------------------------------------------
+
+    pub(crate) fn with_metadata<R>(&self, read: impl FnOnce(&Metadata) -> R) -> R {
+        read(&self.state.borrow().metadata)
+    }
+
+    pub(crate) fn with_metadata_mut<R>(&self, change: impl FnOnce(&mut Metadata) -> R) -> R {
+        change(&mut self.state.borrow_mut().metadata)
+    }
+
+    /// Every context variable by name, in deterministic key order.
+    pub fn variables(&self) -> BTreeMap<String, Value> {
+        self.with_metadata(|metadata| metadata.variables.values.clone())
+    }
+
+    pub fn variable(&self, name: &str) -> Option<Value> {
+        self.with_metadata(|metadata| metadata.variables.values.get(name).cloned())
+    }
+
+    pub fn variable_descriptions(&self) -> BTreeMap<String, String> {
+        self.with_metadata(|metadata| metadata.variables.descriptions.clone())
+    }
+
+    pub fn property(
+        &self,
+        entity: EntityRef,
+        property_type: &str,
+        custom_id: Option<&str>,
+    ) -> Option<Value> {
+        let key = crate::attrs::PropertyKey::new(
+            property_type.to_string(),
+            custom_id.map(str::to_string),
+        );
+        crate::attrs::properties_on(self, entity).get(&key).cloned()
+    }
+
+    /// Live entities with a named attribute or a matching legacy attribute.
+    #[allow(dead_code, reason = "M1.2 wires ATTRIBUTE queries to this accessor")]
+    pub(crate) fn entities_matching_attribute(
+        &self,
+        name: Option<&str>,
+        pattern: Option<&Value>,
+    ) -> Vec<EntityRef> {
+        crate::attrs::matching_entities(self, name, pattern)
+    }
+
+    pub fn pattern_data(&self, id: &[String]) -> Option<Value> {
+        self.with_metadata(|metadata| metadata.patterns.data.get(id).cloned())
+    }
+
+    // ------------------------------------------------------------------
     // Features
     // ------------------------------------------------------------------
 
@@ -976,6 +1039,7 @@ impl CadContext {
         state.clock = state.clock.saturating_add(1);
         let opened_at = state.clock;
         let operation_len = state.operations.len();
+        let metadata = state.metadata.clone();
         state.frames.push(Frame {
             id: id.clone(),
             holdback: as_version,
@@ -983,6 +1047,7 @@ impl CadContext {
             operation_len,
             snapshots: BTreeMap::new(),
             undo: Vec::new(),
+            metadata,
         });
         if !state.started.contains(&id) {
             state.started.push(id.clone());
@@ -1695,6 +1760,7 @@ fn commit(state: &mut ContextState) {
     let Some(frame) = state.frames.pop() else {
         return;
     };
+    state.metadata.patterns.close_feature(&frame.id);
     let Some(parent) = state.frames.last_mut() else {
         return;
     };
@@ -1714,6 +1780,8 @@ fn rollback(state: &mut ContextState) {
         return;
     };
     state.operations.truncate(frame.operation_len);
+    state.metadata = frame.metadata;
+    state.metadata.patterns.close_feature(&frame.id);
     state.clock = state.clock.saturating_add(1);
     let generation = state.clock;
     for (id, snapshot) in frame.snapshots {

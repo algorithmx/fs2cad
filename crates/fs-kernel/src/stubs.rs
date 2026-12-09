@@ -13,8 +13,7 @@
 //!   this kernel makes. The stage named in `until` changes that, and replaces
 //!   the stub.
 //!   A fixed answer goes by the same rule: an empty array for what the
-//!   context cannot hold yet is a stub too (`@getAttributes`), and is
-//!   counted like one.
+//!   context cannot hold yet is a stub too, and is counted like one.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -32,8 +31,7 @@ pub enum Answer {
     Absent,
     /// Every entity is on the side this filter lets through: the subquery.
     Pass,
-    /// The transform that changes nothing, unitless, as the pattern
-    /// transforms are returned for the standard library to make a `Transform`.
+    /// Retained for the query-side impossible-answer match in `query.rs`.
     IdentityTransform,
     /// `[]`: there is nothing of the kind asked for.
     EmptyArray,
@@ -178,42 +176,12 @@ const BUILTINS: &[Stub] = &[
         because: "No sheet metal can be in a context: no operation is built that makes any.",
     },
     Stub {
-        name: "@getAttributes",
-        answer: Answer::EmptyArray,
-        flag: None,
-        until: "M1.6",
-        because: "`@setAttribute` is not built, so no attribute can be on a context to get.",
-    },
-    Stub {
         name: "@getTolerantParameterIds",
         answer: Answer::EmptyMap,
         flag: None,
         until: "M4.1",
         because: "No parameter is taken for tolerant: `@setTolerantParameter` is not built, \
             so a quantity is built at the value it is given.",
-    },
-    Stub {
-        name: "@isInFeaturePattern",
-        answer: Answer::No,
-        flag: None,
-        until: "M1.6",
-        because: "`@opPattern` is not built, so no feature is in a pattern.",
-    },
-    Stub {
-        name: "@getFullPatternTransform",
-        answer: Answer::IdentityTransform,
-        flag: None,
-        until: "M1.6",
-        because: "`@opPattern` is not built, so outside a pattern there is no transform \
-            but the one that changes nothing.",
-    },
-    Stub {
-        name: "@getRemainderPatternTransform",
-        answer: Answer::IdentityTransform,
-        flag: None,
-        until: "M1.6",
-        because: "`@opPattern` is not built, so outside a pattern there is no transform \
-            left over but the one that changes nothing.",
     },
 ];
 
