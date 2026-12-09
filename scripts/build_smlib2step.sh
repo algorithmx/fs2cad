@@ -36,7 +36,12 @@ SMLIB_PREBUILT="${SMLIB_PREBUILT_DIR:-$TARGET_DIR/smlib-cache}"
 OCCT_ROOT="${OCCT_ROOT:-$TARGET_DIR/occt-dev}"
 OCCT_INC="$OCCT_ROOT/usr/include/opencascade"
 OCCT_LIB="$OCCT_ROOT/usr/lib/x86_64-linux-gnu"
-SMLIB_SRC="$ROOT/../usd-brep/source"
+# SMLIB_SRC may name the usd-brep checkout (as the Rust build.rs takes it) or
+# its source/ directory; default is the sibling checkout of this repo.
+SMLIB_SRC="${SMLIB_SRC:-$ROOT/../usd-brep}"
+if [ -d "$SMLIB_SRC/source/SMLib/inc" ]; then
+    SMLIB_SRC="$SMLIB_SRC/source"
+fi
 
 if [ ! -f "$SMLIB_PREBUILT/libSMLib.a" ] || [ ! -f "$SMLIB_PREBUILT/libSM_API.a" ]; then
     echo "error: prebuilt SMLib libraries not found in $SMLIB_PREBUILT" >&2

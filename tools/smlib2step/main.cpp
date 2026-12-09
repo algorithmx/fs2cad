@@ -343,7 +343,10 @@ bool verify_roundtrip(const char* step_path, std::string& err) {
         volume = 0.0;
     }
     try {
-        BRepGProp::SurfaceProperties(comp_shape, sg);
+        // The epsilon overload integrates adaptively: the default fixed Gauss
+        // order under-integrates rational NURBS faces (probed 2026-12-09,
+        // M1.G: a NURBS-converted cone's area read 0.2% high).
+        BRepGProp::SurfaceProperties(comp_shape, sg, 1.0e-9);
         area = sg.Mass();
     } catch (...) {
         area = 0.0;
