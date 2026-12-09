@@ -20,14 +20,20 @@
 
 use fs_interp::kernel::{BuiltinResult, Host};
 use fs_interp::value::{map_insert, Map, Value};
-use fs_interp::Error;
 use smlib::BBox3;
 
-use crate::context::{enclosing, BodyKind, CadContext, EntityRef, PlaneFrame};
+use crate::context::{enclosing, BodyId, BodyKind, CadContext, EntityRef, PlaneFrame};
 use crate::naming::{EntityKind, TransientId};
 use crate::num::{to_f64, widen};
 use crate::query::{transient_query, volume};
 use crate::{context_arg, CadKernel};
+
+mod curves;
+mod distance;
+mod geom;
+mod mass;
+mod misc;
+mod surfaces;
 
 /// The evaluator and query builtins this module answers. `None` for any other
 /// name.
@@ -49,6 +55,28 @@ pub(crate) fn builtin(
         "@evArea" => Some(area_of(kernel, args, host)),
         "@evVertexPoint" => Some(vertex_point(kernel, args, host)),
         "@evPlane" => Some(plane_of(kernel, args, host)),
+        "@evLength" => Some(curves::length_of(kernel, args, host)),
+        "@evLine" => Some(curves::line_of(kernel, args, host)),
+        "@evAxis" => Some(curves::axis_of(kernel, args, host)),
+        "@evEdgeTangentLines" => Some(curves::edge_tangent_lines(kernel, args, host)),
+        "@evCurveDefinition" => Some(curves::curve_definition(kernel, args, host)),
+        "@evEdgeCurvatures" => Some(curves::edge_curvatures(kernel, args, host)),
+        "@evPlanarEdge" => Some(curves::planar_edge(kernel, args, host)),
+        "@evEdgeConvexity" => Some(curves::edge_convexity(kernel, args, host)),
+        "@evSurfaceDefinition" => Some(surfaces::surface_definition(kernel, args, host)),
+        "@evFaceTangentPlanes" => Some(surfaces::face_tangent_planes(kernel, args, host)),
+        "@evFaceTangentPlanesAtEdge" => {
+            Some(surfaces::face_tangent_planes_at_edge(kernel, args, host))
+        }
+        "@evFilletRadius" => Some(surfaces::fillet_radius(kernel, args, host)),
+        "@evOffsetDetection" => Some(surfaces::offset_detection(kernel, args, host)),
+        "@evDistance" => Some(distance::distance(kernel, args, host)),
+        "@evApproximateCentroid" => Some(mass::approximate_centroid(kernel, args, host)),
+        "@evApproximateMassProperties" => {
+            Some(mass::approximate_mass_properties(kernel, args, host))
+        }
+        "@evOwnerSketchPlane" => Some(misc::owner_sketch_plane(kernel, args, host)),
+        "@evMateConnector" => Some(misc::mate_connector(kernel, args, host)),
         _ => None,
     }
 }
@@ -125,6 +153,12 @@ fn length_vector_of(host: &mut dyn Host, points: [f64; 3]) -> Value {
 /// `UnitSpec`, which is what `2 * meter` comes to and what its functions
 /// ask for.
 fn quantity(host: &mut dyn Host, value: f64, power: u32) -> Value {
+    quantity_i(host, value, i32::try_from(power).unwrap_or(i32::MAX))
+}
+
+/// A quantity of metres to an integer `power`; negative powers are inverse
+/// lengths, as curvatures are.
+fn quantity_i(host: &mut dyn Host, value: f64, power: i32) -> Value {
     let mut unit = Map::new();
     map_insert(
         &mut unit,
@@ -139,6 +173,67 @@ fn quantity(host: &mut dyn Host, value: f64, power: u32) -> Value {
     );
     map_insert(&mut map, Value::from("value"), Value::from(value));
     typed(host, Value::map(map), "ValueWithUnits")
+}
+
+/// An angle quantity in degrees, as the standard library keeps angles.
+fn angle(host: &mut dyn Host, degrees: f64) -> Value {
+    let mut unit = Map::new();
+    map_insert(&mut unit, Value::from("degree"), Value::from(1.0));
+    let mut map = Map::new();
+    map_insert(
+        &mut map,
+        Value::from("unit"),
+        typed(host, Value::map(unit), "UnitSpec"),
+    );
+    map_insert(&mut map, Value::from("value"), Value::from(degrees));
+    typed(host, Value::map(map), "ValueWithUnits")
+}
+
+// ---------------------------------------------------------------------------
+// Geometry access shared by the evaluators
+// ---------------------------------------------------------------------------
+
+/// The first raw SMLib index behind an entity: its first piece.
+fn first_raw(context: &CadContext, entity: EntityRef) -> Option<u32> {
+    let (kind, tag) = entity.tag()?;
+    let view = context.topology(entity.body())?;
+    view.entity(kind, tag)?.raw.first().map(|raw| raw.index)
+}
+
+/// The snapshot's info for the entity's first face.
+fn face_info_of(context: &CadContext, entity: EntityRef) -> Option<smlib::FaceInfo> {
+    let raw = first_raw(context, entity)?;
+    context
+        .topology(entity.body())?
+        .snapshot()
+        .faces
+        .get(widen(raw))
+        .cloned()
+}
+
+/// The snapshot's info for the entity's first edge.
+fn edge_info_of(context: &CadContext, entity: EntityRef) -> Option<smlib::EdgeInfo> {
+    let raw = first_raw(context, entity)?;
+    context
+        .topology(entity.body())?
+        .snapshot()
+        .edges
+        .get(widen(raw))
+        .cloned()
+}
+
+/// Run a read-only evaluation against a body's brep. A failure of the
+/// geometry is a catchable error, as Onshape's evaluators throw.
+fn eval_brep<T>(
+    context: &CadContext,
+    body: BodyId,
+    read: impl FnOnce(&smlib::SmBrep) -> smlib::Result<T>,
+) -> Result<T, BuiltinResult> {
+    match context.with_brep(body, read) {
+        Some(Ok(value)) => Ok(value),
+        Some(Err(error)) => Err(thrown(error.message)),
+        None => Err(thrown("the entity's body has no geometry")),
+    }
 }
 
 /// What an evaluator found for the entity it was asked about.
@@ -293,9 +388,20 @@ fn vertex_position(context: &CadContext, entity: EntityRef) -> Option<[f64; 3]> 
     }
 }
 
-/// The `Unimplemented` error for a case that is not built.
-fn not_built(what: impl Into<String>) -> BuiltinResult {
-    BuiltinResult::Fail(Error::unimplemented(what))
+/// The eight corners of a box.
+fn box_corners(bbox: BBox3) -> [[f64; 3]; 8] {
+    let [x0, y0, z0] = bbox.min;
+    let [x1, y1, z1] = bbox.max;
+    [
+        [x0, y0, z0],
+        [x1, y0, z0],
+        [x0, y1, z0],
+        [x0, y0, z1],
+        [x1, y1, z0],
+        [x1, y0, z1],
+        [x0, y1, z1],
+        [x1, y1, z1],
+    ]
 }
 
 /// The box around an entity. A face's is the loose one SMLib gives for it,
@@ -323,10 +429,29 @@ fn bounds_of(
             .and_then(|measures| measures.faces.get(&tag).copied())
             .map(|(_, bbox)| Found::There(bbox))
             .unwrap_or(Found::Nothing)),
-        // SMLib's shim gives no box for an edge alone.
-        Some((EntityKind::Edge, _)) => Err(not_built(
-            "evBox of an edge: the shim gives no box for an edge alone",
-        )),
+        Some((EntityKind::Edge, tag)) => {
+            let Some(view) = context.topology(body) else {
+                return Ok(Found::Nothing);
+            };
+            let Some(logical) = view.entity(EntityKind::Edge, tag) else {
+                return Ok(Found::Nothing);
+            };
+            let raws: Vec<u32> = logical.raw.iter().map(|raw| raw.index).collect();
+            let mut bounds: Option<BBox3> = None;
+            for raw in raws {
+                match context.with_brep(body, |brep| brep.edge_bbox(raw, tight)) {
+                    Some(Ok(found)) => {
+                        bounds = Some(match bounds {
+                            None => found,
+                            Some(so_far) => enclosing(so_far, found),
+                        });
+                    }
+                    Some(Err(error)) => return Err(thrown(error.message)),
+                    None => return Ok(Found::Nothing),
+                }
+            }
+            Ok(bounds.map_or(Found::Nothing, Found::There))
+        }
     }
 }
 
@@ -338,12 +463,20 @@ fn box_3d(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinRes
         Ok(found) => found,
         Err(result) => return result,
     };
-    if arg
+    // With a `cSys` the box is measured in that coordinate system: every
+    // corner of every entity's box is carried into its frame.
+    let frame = match arg
         .get(&Value::from("cSys"))
-        .is_some_and(|value| !value.is_undefined())
+        .filter(|value| !value.is_undefined())
     {
-        return not_built("evBox with `cSys`, a coordinate system of its own");
-    }
+        None => None,
+        Some(value) => match geom::coord_system(&value) {
+            Some((origin, x_axis, z_axis)) => {
+                Some((origin, x_axis, geom::frame_y(z_axis, x_axis), z_axis))
+            }
+            None => return thrown("evBox: `cSys` must be a CoordSystem"),
+        },
+    };
     let tight = arg
         .get(&Value::from("tight"))
         .and_then(|value| value.as_bool())
@@ -356,6 +489,30 @@ fn box_3d(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinRes
     for entity in entities {
         match bounds_of(context, entity, tight) {
             Ok(Found::There(found)) => {
+                let found = match &frame {
+                    None => found,
+                    Some((origin, x_axis, y_axis, z_axis)) => {
+                        let mut out = BBox3 {
+                            min: [f64::INFINITY; 3],
+                            max: [f64::NEG_INFINITY; 3],
+                        };
+                        for corner in box_corners(found) {
+                            let d = geom::sub(corner, *origin);
+                            let local = [
+                                geom::dot(d, *x_axis),
+                                geom::dot(d, *y_axis),
+                                geom::dot(d, *z_axis),
+                            ];
+                            for (slot, value) in out.min.iter_mut().zip(local) {
+                                *slot = slot.min(value);
+                            }
+                            for (slot, value) in out.max.iter_mut().zip(local) {
+                                *slot = slot.max(value);
+                            }
+                        }
+                        out
+                    }
+                };
                 bounds = Some(match bounds {
                     None => found,
                     Some(so_far) => enclosing(so_far, found),
@@ -467,27 +624,9 @@ fn vertex_point(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> Buil
     }
 }
 
-/// Whether a face of a body is planar.
-fn face_is_planar(context: &CadContext, entity: EntityRef) -> Option<bool> {
-    let body = entity.body();
-    match entity.tag() {
-        Some((EntityKind::Face, tag)) => {
-            let view = context.topology(body)?;
-            let face = view.entity(EntityKind::Face, tag)?;
-            let raw = face.raw.first()?;
-            Some(
-                view.snapshot()
-                    .faces
-                    .get(widen(raw.index))
-                    .is_some_and(|info| info.is_planar),
-            )
-        }
-        _ => None,
-    }
-}
-
 /// `@evPlane(context, { "face" : Query })`: the plane of the first entity of
-/// the query.
+/// the query: a construction plane, a sketch's region, a mate connector, or
+/// a planar face of a solid (its outward normal, fixed in Wave 0 `4b613b0`).
 fn plane_of(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinResult {
     let (context, arg) = match arguments(args) {
         Ok(found) => found,
@@ -505,15 +644,11 @@ fn plane_of(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> BuiltinR
     // made on, which is the one to sketch or extrude on.
     let frame = context
         .plane(body)
-        .or_else(|| context.body_sketch(body).map(|sketch| sketch.plane));
+        .or_else(|| context.body_sketch(body).map(|sketch| sketch.plane))
+        .or_else(|| misc::mate_connector_frame(context, entity))
+        .or_else(|| curves::planar_face_frame(context, entity));
     let frame = match frame {
         Some(frame) => frame,
-        None if face_is_planar(context, entity).unwrap_or(false) => {
-            return not_built(
-                "evPlane of a planar face of a solid: the shim reports a face's orientation \
-                the wrong way round, so which way the face points is not known here",
-            );
-        }
         None => {
             return thrown(format!(
                 "evPlane: {} is not a planar face or a construction plane",

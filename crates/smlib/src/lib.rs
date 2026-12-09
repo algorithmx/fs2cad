@@ -6,6 +6,7 @@
 
 pub mod brep;
 pub mod error;
+pub mod eval;
 pub mod tess;
 pub mod topology;
 
@@ -19,6 +20,10 @@ pub(crate) fn widen(v: u32) -> usize {
 
 pub use brep::{BBox3, MassProperties, SmBrep};
 pub use error::{Result, SmError, SmStatus};
+pub use eval::{
+    ClosestOnEdge, ClosestOnFace, CurveDef, EdgeFrame, EdgeSample, EntityDistance, EvalEntity,
+    FaceRegion, FaceSample, Moments, SurfaceDef,
+};
 pub use tess::{TessParams, TriMesh};
 pub use topology::{
     CurveInput, CurveKind, EdgeInfo, FaceInfo, SurfaceKind, SurfaceParams, TopoSnapshot, VertexInfo,

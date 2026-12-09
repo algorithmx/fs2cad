@@ -12,6 +12,8 @@
 
 #![allow(non_camel_case_types)]
 
+pub mod eval;
+
 use std::os::raw::c_char;
 
 pub const SM_SHIM_SUCCESS: i32 = 1000;
