@@ -1,6 +1,8 @@
 //! `@opExtrude`: extrude sketch regions, planar faces of solid bodies, and
-//! edges or wires (into sheets) with blind, symmetric, through-all and
-//! up-to-face/body/vertex/next bounds, a second direction, and draft.
+//! edges or wires (into sheets) with blind, through-all and
+//! up-to-face/body/vertex/next bounds, a second direction, and draft. The
+//! standard library maps a symmetric extrude onto the start and end bounds
+//! itself (`extrudeCommon.fs`), so the kernel takes no symmetric key.
 //!
 //! The work is done on free-standing `SmBrep`s; only finished bodies enter
 //! the context, so an extrusion that fails half way leaves nothing behind
@@ -343,6 +345,38 @@ fn reach(bbox: BBox3, p_ref: [f64; 3], u: [f64; 3]) -> f64 {
         .fold(f64::NEG_INFINITY, f64::max)
 }
 
+/// How far along `way * u` a corner of `box` crosses the plane
+/// `(origin, normal)`. The corner crossing is an affine function of the
+/// corner, so its extreme over the box is one of the box's corners.
+///
+/// `way` is `1` for the end side and `-1` for the start side. A sweep must
+/// reach the *farthest* (or *nearest*) corner's crossing, not just the
+/// reference point's: the half-space trim can only take material away, so a
+/// sweep that stops at the reference point's crossing leaves a flat cap at
+/// that one height instead of the oblique cap the bound plane asks for.
+/// `at_least` (the reference point's own crossing) always holds, and the
+/// margin keeps the boolean intersection clear of tangency.
+fn plane_reach(
+    origin: [f64; 3],
+    normal: [f64; 3],
+    u: [f64; 3],
+    cover: BBox3,
+    way: f64,
+    at_least: f64,
+) -> f64 {
+    let denom = dot(u, normal);
+    let mut reach = at_least;
+    for corner in corners(cover) {
+        let t = way * dot(sub(origin, corner), normal) / denom;
+        reach = if way > 0.0 {
+            reach.max(t)
+        } else {
+            reach.min(t)
+        };
+    }
+    reach + way * OVERSHOOT * reach.abs().max(1.0)
+}
+
 impl Spec {
     fn parse(operation: &Operation<'_>) -> Result<Spec, BuiltinResult> {
         if let Some(domain) = operation
@@ -434,15 +468,6 @@ impl Spec {
             end_entity: operation.member("endBoundEntity"),
             start_entity,
         };
-        if operation.given("symmetric") || operation.given("midplane") {
-            if spec.end_bound != "BLIND" {
-                return Err(operation.unimplemented("a symmetric extrude that is not blind"));
-            }
-            spec.end_depth /= 2.0;
-            spec.start_bound = "BLIND".to_string();
-            spec.start_depth = -spec.end_depth;
-            spec.start_opposite = false;
-        }
         // A negative blind depth extrudes the other way.
         if spec.end_bound == "BLIND" && spec.end_depth < 0.0 {
             spec.end_depth = -spec.end_depth;
@@ -1171,8 +1196,19 @@ fn build_profile(
             *body
         }
     };
-    let end = resolve_side(operation, kernel, spec, true, u, p_ref, own_body)?;
-    let start = resolve_side(operation, kernel, spec, false, u, p_ref, own_body)?;
+    let mut end = resolve_side(operation, kernel, spec, true, u, p_ref, own_body)?;
+    let mut start = resolve_side(operation, kernel, spec, false, u, p_ref, own_body)?;
+    // A planar cap must be reached by every profile corner, not just the
+    // reference point: the half-space trim can only remove material, so a
+    // sweep that stops at the reference point's crossing leaves a flat cap
+    // at that one height. Sweep past the farthest corner instead; the trim
+    // then cuts the oblique cap exactly.
+    if let Cap::Plane { origin, normal } = end.cap {
+        end.t = plane_reach(origin, normal, u, profile_box, 1.0, end.t);
+    }
+    if let Cap::Plane { origin, normal } = start.cap {
+        start.t = plane_reach(origin, normal, u, profile_box, -1.0, start.t);
+    }
     if end.t - start.t <= 0.0 {
         return Err(BuiltinResult::Error(
             "the bounds of the extrusion leave nothing to extrude".to_string(),

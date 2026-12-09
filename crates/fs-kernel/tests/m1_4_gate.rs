@@ -2,9 +2,11 @@
 //! Tier-1 `op*` builtins, called through the real, unmodified standard
 //! library, build what analysis says they build.
 //!
-//! * `@opExtrude`: blind, symmetric, through-all, up-to face/body/vertex/
-//!   next, a second direction, draft, planar solid faces, and edges swept
-//!   into sheets.
+//! * `@opExtrude`: blind, through-all, up-to face/body/vertex/next, a
+//!   second direction, draft, planar solid faces, and edges swept into
+//!   sheets. A symmetric extrude arrives as the standard library's mapped
+//!   start/end bounds — the kernel takes no `symmetric` key (see
+//!   `a_symmetric_extrude_straddles_the_sketch_plane`).
 //! * `@opBoolean`: union, subtraction, intersection, subtract-complement,
 //!   `keepTools`, grouping, sheets, and a cut that leaves two lumps becoming
 //!   two bodies.
@@ -90,21 +92,9 @@ export function buildBlind(context is Context)
             });
 }
 
-// A symmetric extrude, straight through opExtrude.
-export function buildSymmetric(context is Context)
-{
-    const id = GATE + "symmetric";
-    squareSketch(context, id, vector(0, 0) * millimeter, vector(20, 20) * millimeter, XY_PLANE);
-    opExtrude(context, id + "extrude1", {
-                "entities" : qSketchRegion(id + "sketch1"),
-                "direction" : vector(0, 0, 1),
-                "endBound" : BoundingType.BLIND,
-                "endDepth" : 10 * millimeter,
-                "symmetric" : true
-            });
-}
-
-// The start-bound form the standard library maps a symmetric extrude to.
+// The start/end-bound form the standard library maps a symmetric extrude
+// onto (extrudeCommon.fs): `symmetric` is its feature-level flag, already
+// consumed there, so opExtrude only ever sees these bounds.
 export function buildSymmetricMapped(context is Context)
 {
     const id = GATE + "symmetricMapped";
@@ -151,6 +141,33 @@ export function buildUpToFace(context is Context)
                 "direction" : vector(0, 0, 1),
                 "endBound" : BoundingType.UP_TO_SURFACE,
                 "endBoundEntity" : qContainsPoint(qCreatedBy(id + "box", EntityType.FACE), vector(10, 10, 30) * millimeter)
+            });
+}
+
+// Up to the hypotenuse of a wedge: the bound face is slanted, so the cap
+// must come out oblique, not flat at the reference point's height.
+export function buildUpToSlant(context is Context)
+{
+    const id = GATE + "upToSlant";
+    const xzPlane = plane(vector(0, 0, 0) * millimeter, vector(0, -1, 0), vector(1, 0, 0));
+    const sketchW = newSketchOnPlane(context, id + "sketchW", { "sketchPlane" : xzPlane });
+    skLineSegment(sketchW, "l1", { "start" : vector(0, 0) * millimeter, "end" : vector(60, 0) * millimeter });
+    skLineSegment(sketchW, "l2", { "start" : vector(60, 0) * millimeter, "end" : vector(60, 30) * millimeter });
+    skLineSegment(sketchW, "l3", { "start" : vector(60, 30) * millimeter, "end" : vector(0, 0) * millimeter });
+    skSolve(sketchW);
+    extrude(context, id + "wedge", {
+                "entities" : qSketchRegion(id + "sketchW"),
+                "endBound" : BoundingType.BLIND,
+                "depth" : 40 * millimeter
+            });
+    const belowPlane = plane(vector(0, 0, -10) * millimeter, vector(0, 0, 1), vector(1, 0, 0));
+    const sketchP = newSketchOnPlane(context, id + "sketchP", { "sketchPlane" : belowPlane });
+    skRectangle(sketchP, "rectangle1", { "firstCorner" : vector(10, -20) * millimeter, "secondCorner" : vector(20, -10) * millimeter });
+    skSolve(sketchP);
+    extrude(context, id + "pillar", {
+                "entities" : qSketchRegion(id + "sketchP"),
+                "endBound" : BoundingType.UP_TO_SURFACE,
+                "endBoundEntityFace" : qContainsPoint(qCreatedBy(id + "wedge", EntityType.FACE), vector(30, -20, 15) * millimeter)
             });
 }
 
@@ -766,13 +783,8 @@ fn a_symmetric_extrude_straddles_the_sketch_plane() {
     let _guard = kernel();
     let (mut loaded, context) = start();
     let ctx = cad(&context);
-    fs(&mut loaded, &context, "buildSymmetric");
-    let body = only_body(ctx, &["gate", "symmetric", "extrude1"]);
-    assert!((volume(ctx, body) - 20.0 * 20.0 * 10.0 * MM3).abs() < 1e-15);
-    assert_box(ctx, body, [0.0, 0.0, -0.005], [0.02, 0.02, 0.005]);
-
-    // The mapped form the standard library sends for `midplane` gives the
-    // same body.
+    // The standard library maps a symmetric extrude onto the start and end
+    // bounds before it calls; the kernel must not halve them again.
     fs(&mut loaded, &context, "buildSymmetricMapped");
     let mapped = only_body(ctx, &["gate", "symmetricMapped", "extrude1"]);
     assert!((volume(ctx, mapped) - 20.0 * 20.0 * 10.0 * MM3).abs() < 1e-15);
@@ -805,6 +817,24 @@ fn an_up_to_face_extrude_stops_on_the_face() {
     let body = only_body(ctx, &["gate", "upToFace", "extrude1"]);
     assert_box(ctx, body, [0.005, 0.005, 0.0], [0.015, 0.015, 0.03]);
     assert!((volume(ctx, body) - 0.01 * 0.01 * 0.03).abs() < 1e-12);
+    accounted_for(&loaded.0);
+}
+
+#[test]
+fn an_up_to_face_extrude_caps_obliquely_on_a_slanted_face() {
+    let _guard = kernel();
+    let (mut loaded, context) = start();
+    let ctx = cad(&context);
+    fs(&mut loaded, &context, "buildUpToSlant");
+    let body = only_body(ctx, &["gate", "upToSlant", "pillar"]);
+    // The wedge's hypotenuse rises z = 0.5 x, so the pillar's height over
+    // (x, y) is 10 mm + 0.5 x: V = int over [10,20]x[-20,-10] of
+    // (10 + 0.5 x) = 1750 mm^3. A sweep that stopped at the reference
+    // point's crossing would leave a flat cap at z = 5 mm (1500 mm^3).
+    assert!((volume(ctx, body) - 1750.0 * MM3).abs() < 1e-9);
+    // The cap is oblique: the pillar's top reaches z = 10 mm at x = 20.
+    let bbox = ctx.bounding_box(body).unwrap();
+    assert!((bbox.max[2] - 0.01).abs() < 1e-5, "{bbox:?}");
     accounted_for(&loaded.0);
 }
 
