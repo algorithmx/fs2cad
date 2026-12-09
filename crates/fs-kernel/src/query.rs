@@ -11,8 +11,9 @@
 //! vertices, then its edges, then its faces, each in the order they were
 //! created, and the body itself last. `qUnion` keeps the order of its
 //! subqueries, `qIntersection` and `qSubtraction` that of their first query,
-//! as `query.fs` promises. Which order Onshape itself uses is not known yet;
-//! it is to be calibrated in `M1.2`.
+//! as `query.fs` promises. `evaluateQuery` otherwise documents its order as
+//! arbitrary; this canonical order is deterministic across identical runs,
+//! and geometric queries keep their input order while returning every tie.
 //!
 //! ```
 //! use fs_interp::Value;
@@ -26,6 +27,11 @@
 //! # }
 //! ```
 
+mod adjacency;
+mod math;
+mod provenance;
+mod spatial;
+
 use std::collections::BTreeSet;
 
 use fs_interp::value::{map_insert, Map, Value};
@@ -33,7 +39,7 @@ use fs_interp::Error;
 
 use crate::context::{BodyId, BodyKind, CadContext, EntityRef};
 use crate::member_name;
-use crate::naming::{id_of, EntityKind, Id};
+use crate::naming::{id_of, CreationOrigin, EntityKind, EntityTag, Id};
 use crate::num::{trunc_i64, widen};
 use crate::stubs::{self, Answer, Stub};
 use crate::topology::{LogicalEntity, LogicalTopologyView};
@@ -72,6 +78,20 @@ pub const QUERY_TYPES: &[&str] = &[
     "BODY_TYPE",
     "CONSTRUCTION_FILTER",
     "SKETCH_OBJECT_FILTER",
+    "EDGE_ADJACENT",
+    "VERTEX_ADJACENT",
+    "UNIQUE_VERTICES",
+    "PARALLEL_EDGES",
+    "COINCIDENT",
+    "PLANE_NORMAL",
+    "PLANE_PARALLEL_DIRECTION",
+    "FACE_PARALLEL_DIRECTION",
+    "CONTAINS_POINT",
+    "CLOSEST_TO",
+    "FARTHEST_ALONG",
+    "CAP_ENTITY",
+    "TRACKING",
+    "ATTRIBUTE_FILTER",
 ];
 
 /// What an `EntityType` member names.
@@ -309,6 +329,20 @@ impl<'a> Resolver<'a> {
                     .collect())
             }
             "GEOMETRY" => self.geometry(query),
+            "EDGE_ADJACENT" => self.adjacent(query, true),
+            "VERTEX_ADJACENT" => self.adjacent(query, false),
+            "UNIQUE_VERTICES" => self.unique_vertices(query),
+            "PARALLEL_EDGES" => self.parallel_edges(query),
+            "COINCIDENT" => self.coincident(query),
+            "PLANE_NORMAL" => self.plane_normal(query),
+            "PLANE_PARALLEL_DIRECTION" => self.faces_parallel_direction(query, true),
+            "FACE_PARALLEL_DIRECTION" => self.faces_parallel_direction(query, false),
+            "CONTAINS_POINT" => self.contains_point(query),
+            "CLOSEST_TO" => self.closest_to(query),
+            "FARTHEST_ALONG" => self.farthest_along(query),
+            "CAP_ENTITY" => self.cap_entities(query),
+            "TRACKING" => self.tracking(query),
+            "ATTRIBUTE_FILTER" => self.attributes(query),
             "BODY_TYPE" => {
                 let types = self
                     .body_types(query)?
@@ -349,6 +383,71 @@ impl<'a> Resolver<'a> {
                 }
                 None => Err(Error::unimplemented(format!("query type {other}"))),
             },
+        }
+    }
+
+    /// The number of entities, avoiding subqueries that cannot affect it.
+    pub fn resolve_count(&mut self, query: &Value) -> Result<usize> {
+        match query_type(query)?.as_str() {
+            "NOTHING" => Ok(0),
+            "INTERSECTION" => {
+                for subquery in self.subqueries(query)? {
+                    if !self.resolve_any(&subquery)? {
+                        return Ok(0);
+                    }
+                }
+                Ok(self.resolve(query)?.len())
+            }
+            "SUBTRACTION" => {
+                let first = query
+                    .get(&Value::from("query1"))
+                    .ok_or_else(|| Error::type_error("the query needs a `query1`"))?;
+                if !self.resolve_any(&first)? {
+                    Ok(0)
+                } else {
+                    Ok(self.resolve(query)?.len())
+                }
+            }
+            _ => Ok(self.resolve(query)?.len()),
+        }
+    }
+
+    /// Whether anything matches, stopping at the first decisive subquery.
+    pub fn resolve_any(&mut self, query: &Value) -> Result<bool> {
+        match query_type(query)?.as_str() {
+            "NOTHING" => Ok(false),
+            "UNION" => {
+                for subquery in self.subqueries(query)? {
+                    if self.resolve_any(&subquery)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            "INTERSECTION" => {
+                for subquery in self.subqueries(query)? {
+                    if !self.resolve_any(&subquery)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(!self.resolve(query)?.is_empty())
+            }
+            "SUBTRACTION" => {
+                let first = query
+                    .get(&Value::from("query1"))
+                    .ok_or_else(|| Error::type_error("the query needs a `query1`"))?;
+                if !self.resolve_any(&first)? {
+                    return Ok(false);
+                }
+                let second = query
+                    .get(&Value::from("query2"))
+                    .ok_or_else(|| Error::type_error("the query needs a `query2`"))?;
+                if !self.resolve_any(&second)? {
+                    return Ok(true);
+                }
+                Ok(!self.resolve(query)?.is_empty())
+            }
+            _ => Ok(!self.resolve(query)?.is_empty()),
         }
     }
 
@@ -614,11 +713,14 @@ impl<'a> Resolver<'a> {
             .and_then(|history| member_name(&history))
             .is_some_and(|history| history == "CREATION");
         let tracks = query.get(&Value::from("derivedFrom")).is_some();
-        if !is_creation || name != "IMPRINT" || tracks {
+        if !is_creation || !matches!(name, "IMPRINT" | "SPLIT") || tracks {
             return Err(Error::unimplemented(format!(
                 "historical query type {name}{}",
                 if tracks { " with `derivedFrom`" } else { "" }
             )));
+        }
+        if name == "SPLIT" {
+            return self.split_by(query);
         }
         let id = self.id_member(query, "operationId")?;
         self.created_by(&id, self.entity_type(query)?)
@@ -755,11 +857,16 @@ impl<'a> Resolver<'a> {
         let is_curve = matches!(geometry, "LINE" | "CIRCLE" | "ARC" | "OTHER_CURVE");
         let is_surface = matches!(
             geometry,
-            "PLANE" | "CYLINDER" | "CONE" | "SPHERE" | "TORUS" | "OTHER_SURFACE"
+            "PLANE"
+                | "CYLINDER"
+                | "CONE"
+                | "SPHERE"
+                | "TORUS"
+                | "EXTRUDED"
+                | "REVOLVED"
+                | "OTHER_SURFACE"
         );
         if !is_curve && !is_surface {
-            // Told apart by what made a surface or brought it in, which the
-            // shim does not report, or by what cannot be in a context.
             return Err(Error::unimplemented(format!("geometry type {geometry}")));
         }
         let Some((kind, tag)) = entity.tag() else {

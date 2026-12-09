@@ -173,6 +173,10 @@ pub struct CreationRecord {
     pub body: BodyId,
     pub transient: TransientId,
     pub created_by: Vec<Id>,
+    pub last_modified_by: Id,
+    /// The operation sequence that introduced this record, zero until the
+    /// creating operation completes.
+    pub created_in: u64,
     pub origin: CreationOrigin,
 }
 
@@ -241,6 +245,10 @@ impl CreationIndex {
 
     pub fn get(&self, tag: EntityTag) -> Option<&CreationRecord> {
         self.records.get(&tag)
+    }
+
+    pub fn records(&self) -> impl Iterator<Item = &CreationRecord> {
+        self.records.values()
     }
 
     pub fn len(&self) -> usize {
@@ -404,7 +412,9 @@ impl CreationIndex {
                 kind,
                 body,
                 transient: TransientId::of_entity(kind, tag),
+                last_modified_by: created_by.last().cloned().unwrap_or_default(),
                 created_by,
+                created_in: 0,
                 origin,
             },
         );
@@ -414,6 +424,34 @@ impl CreationIndex {
 }
 
 impl CreationIndex {
+    /// Mark every entity currently recorded in `body` as last modified by `by`.
+    pub fn mark_modified(
+        &mut self,
+        body: BodyId,
+        by: &Id,
+        sequence: u64,
+        undo: Option<&mut Vec<CreationUndo>>,
+    ) {
+        let tags: Vec<EntityTag> = self
+            .records
+            .values()
+            .filter(|record| {
+                record.body == body && (&record.last_modified_by != by || record.created_in == 0)
+            })
+            .map(|record| record.tag)
+            .collect();
+        let mut discarded = Vec::new();
+        let undo = undo.unwrap_or(&mut discarded);
+        for tag in tags {
+            self.update(tag, undo, |record| {
+                if record.created_in == 0 {
+                    record.created_in = sequence;
+                }
+                record.last_modified_by = by.clone();
+            });
+        }
+    }
+
     /// Change a record, keeping what it was for undo. `None` when there is
     /// no record with that tag.
     fn update<R>(

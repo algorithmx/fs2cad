@@ -41,6 +41,9 @@ pub(crate) fn builtin(
         "@evaluateQuery" => Some(evaluate_query(kernel, args, host)),
         "@evaluateQueryCount" => Some(evaluate_query_count(kernel, args)),
         "@isQueryEmpty" => Some(is_query_empty(kernel, args)),
+        "@lastOperationId" => Some(last_operation_id(args, host, false)),
+        "@getLastActiveId" => Some(last_operation_id(args, host, true)),
+        "@lastModifyingOperationId" => Some(last_modifying_operation_id(kernel, args, host)),
         "@evBox" => Some(box_3d(kernel, args, host)),
         "@evVolume" => Some(volume_of(kernel, args, host)),
         "@evArea" => Some(area_of(kernel, args, host)),
@@ -192,10 +195,15 @@ fn evaluate_query(kernel: &CadKernel, args: &[Value], host: &mut dyn Host) -> Bu
 /// `@evaluateQueryCount(context, { "query" : Query })`.
 fn evaluate_query_count(kernel: &CadKernel, args: &[Value]) -> BuiltinResult {
     match arguments(args) {
-        Ok((context, arg)) => match entities(kernel, context, arg, "query") {
-            Ok(entities) => BuiltinResult::Value(Value::from(to_f64(entities.len()))),
-            Err(result) => result,
-        },
+        Ok((context, arg)) => {
+            let Some(query) = arg.get(&Value::from("query")) else {
+                return BuiltinResult::Error("`query` must be a Query".into());
+            };
+            match kernel.with_resolver(context, |resolver| resolver.resolve_count(&query)) {
+                Ok(count) => BuiltinResult::Value(Value::from(to_f64(count))),
+                Err(error) => BuiltinResult::Fail(error),
+            }
+        }
         Err(result) => result,
     }
 }
@@ -203,12 +211,59 @@ fn evaluate_query_count(kernel: &CadKernel, args: &[Value]) -> BuiltinResult {
 /// `@isQueryEmpty(context, { "query" : Query })`.
 fn is_query_empty(kernel: &CadKernel, args: &[Value]) -> BuiltinResult {
     match arguments(args) {
-        Ok((context, arg)) => match entities(kernel, context, arg, "query") {
-            Ok(entities) => BuiltinResult::Value(Value::Bool(entities.is_empty())),
-            Err(result) => result,
-        },
+        Ok((context, arg)) => {
+            let Some(query) = arg.get(&Value::from("query")) else {
+                return BuiltinResult::Error("`query` must be a Query".into());
+            };
+            match kernel.with_resolver(context, |resolver| resolver.resolve_any(&query)) {
+                Ok(any) => BuiltinResult::Value(Value::Bool(!any)),
+                Err(error) => BuiltinResult::Fail(error),
+            }
+        }
         Err(result) => result,
     }
+}
+
+fn id_value(host: &mut dyn Host, id: Vec<String>) -> Value {
+    typed(
+        host,
+        Value::array(id.into_iter().map(Value::from).collect()),
+        "Id",
+    )
+}
+
+fn last_operation_id(args: &[Value], host: &mut dyn Host, active: bool) -> BuiltinResult {
+    let Some(context) = context_arg(args) else {
+        return BuiltinResult::Error("expects a Context".into());
+    };
+    let id = if active {
+        context.last_active_id()
+    } else {
+        context.last_operation_id()
+    };
+    BuiltinResult::Value(id_value(host, id.unwrap_or_default()))
+}
+
+fn last_modifying_operation_id(
+    kernel: &CadKernel,
+    args: &[Value],
+    host: &mut dyn Host,
+) -> BuiltinResult {
+    let (context, arg) = match arguments(args) {
+        Ok(found) => found,
+        Err(result) => return result,
+    };
+    let entities = match entities(kernel, context, arg, "entity") {
+        Ok(entities) => entities,
+        Err(result) => return result,
+    };
+    let Some(entity) = entities.first() else {
+        return thrown("lastModifyingOperationId: the query resolves to nothing");
+    };
+    let Some(id) = context.last_modifying_operation_id(*entity) else {
+        return thrown("lastModifyingOperationId: the entity is no longer present");
+    };
+    BuiltinResult::Value(id_value(host, id))
 }
 
 // ---------------------------------------------------------------------------

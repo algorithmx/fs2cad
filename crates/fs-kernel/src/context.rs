@@ -409,11 +409,19 @@ struct Frame {
     /// The context clock when the frame opened. Bodies made since belong to
     /// the feature.
     opened_at: u64,
+    /// The operation history length when the frame opened.
+    operation_len: usize,
     /// Each body the feature has changed that existed before it opened, as it
     /// was then.
     snapshots: BTreeMap<BodyId, BodySnapshot>,
     /// Changes to the creation index, oldest first.
     undo: Vec<CreationUndo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OperationRecord {
+    sequence: u64,
+    id: Id,
 }
 
 /// What does not change while a body is edited, so a snapshot and the record
@@ -422,6 +430,7 @@ struct Frame {
 struct BodyMeta {
     id: BodyId,
     created_by: Id,
+    last_modified_by: Id,
     /// The context clock when the body was added.
     created_at: u64,
     kind: BodyKind,
@@ -442,6 +451,7 @@ impl BodyMeta {
     ) -> Self {
         BodyMeta {
             id,
+            last_modified_by: created_by.clone(),
             created_by,
             created_at,
             kind,
@@ -550,6 +560,8 @@ struct ContextState {
     next_body: u64,
     tags: TagAllocator,
     creation: CreationIndex,
+    operations: Vec<OperationRecord>,
+    next_operation: u64,
     /// Open features, outermost first.
     frames: Vec<Frame>,
     /// Feature ids in the order they were first started.
@@ -632,6 +644,8 @@ impl CadContext {
                 next_body: 0,
                 tags: TagAllocator::new(),
                 creation: CreationIndex::new(),
+                operations: Vec::new(),
+                next_operation: 0,
                 frames: Vec::new(),
                 started: Vec::new(),
                 features: BTreeMap::new(),
@@ -825,6 +839,84 @@ impl CadContext {
         self.state.borrow().creation.get(tag).cloned()
     }
 
+    /// The creation records in deterministic tag order.
+    pub fn creation_records(&self) -> Vec<CreationRecord> {
+        self.state.borrow().creation.records().cloned().collect()
+    }
+
+    /// The most recent successful geometry operation.
+    pub fn last_operation_id(&self) -> Option<Id> {
+        self.state
+            .borrow()
+            .operations
+            .last()
+            .map(|operation| operation.id.clone())
+    }
+
+    /// The sequence number of the latest operation. Rolled-back sequence
+    /// numbers are never reused.
+    pub fn operation_sequence(&self) -> u64 {
+        self.state
+            .borrow()
+            .operations
+            .last()
+            .map_or(0, |operation| operation.sequence)
+    }
+
+    /// The sequence of an operation id in the current, rollback-adjusted history.
+    pub fn operation_sequence_for(&self, id: &[String]) -> Option<u64> {
+        self.state
+            .borrow()
+            .operations
+            .iter()
+            .rev()
+            .find(|operation| operation.id == id)
+            .map(|operation| operation.sequence)
+    }
+
+    /// The id under which a temporary operation can run now.
+    pub fn last_active_id(&self) -> Option<Id> {
+        let state = self.state.borrow();
+        state
+            .frames
+            .last()
+            .and_then(|frame| {
+                (state.operations.len() == frame.operation_len).then(|| frame.id.clone())
+            })
+            .or_else(|| {
+                state
+                    .operations
+                    .last()
+                    .map(|operation| operation.id.clone())
+            })
+    }
+
+    /// The operation that created or last modified `entity`.
+    pub fn last_modifying_operation_id(&self, entity: EntityRef) -> Option<Id> {
+        let state = self.state.borrow();
+        match entity {
+            EntityRef::Body(body) => state
+                .bodies
+                .get(&body)
+                .map(|body| body.meta.last_modified_by.clone()),
+            EntityRef::Entity { body, tag, .. } => state
+                .creation
+                .get(tag)
+                .filter(|record| record.body == body)
+                .map(|record| record.last_modified_by.clone()),
+        }
+    }
+
+    /// Attribute query hook, wired to the attribute store by M1.6.
+    pub(crate) fn entities_with_attribute(
+        &self,
+        name: Option<&str>,
+        pattern: Option<&Value>,
+    ) -> Vec<EntityRef> {
+        let _ = (name, pattern);
+        Vec::new()
+    }
+
     /// The entities of `kind` that `feature` created, or that an operation
     /// inside it created, each with its body. In tag order, which is the
     /// order they were created in.
@@ -883,10 +975,12 @@ impl CadContext {
         }
         state.clock = state.clock.saturating_add(1);
         let opened_at = state.clock;
+        let operation_len = state.operations.len();
         state.frames.push(Frame {
             id: id.clone(),
             holdback: as_version,
             opened_at,
+            operation_len,
             snapshots: BTreeMap::new(),
             undo: Vec::new(),
         });
@@ -1197,11 +1291,12 @@ impl CadContext {
         state.bodies.insert(
             id,
             BodyRecord::fresh(
-                BodyMeta::new(id, created_by, created_at, kind, &options),
+                BodyMeta::new(id, created_by.clone(), created_at, kind, &options),
                 created_at,
                 geometry,
             ),
         );
+        record_operation(&mut state, &created_by, &[id]);
         Ok(id)
     }
 
@@ -1225,7 +1320,10 @@ impl CadContext {
         let before = rescue_copy(&state, id)?;
         let result = edit(brep_of(&mut state, id)?);
         match result.and_then(|value| after_change(&mut state, id, by).map(|()| value)) {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                record_operation(&mut state, by, &[id]);
+                Ok(value)
+            }
             Err(error) => {
                 before.restore(&mut state, id);
                 Err(error)
@@ -1341,6 +1439,7 @@ impl CadContext {
             }
             return Err(error);
         }
+        record_operation(&mut state, by, &[target]);
         Ok(())
     }
 
@@ -1370,6 +1469,7 @@ impl CadContext {
             before.restore(&mut state, id);
             return Err(error);
         }
+        record_operation(&mut state, by, &[id]);
         Ok(())
     }
 
@@ -1529,6 +1629,33 @@ fn rescue_copy(state: &ContextState, id: BodyId) -> Result<BodySnapshot, SmError
     }
 }
 
+/// Append a successful operation and mark its live result entities modified.
+fn record_operation(state: &mut ContextState, by: &Id, bodies_changed: &[BodyId]) {
+    state.next_operation = state.next_operation.saturating_add(1);
+    state.operations.push(OperationRecord {
+        sequence: state.next_operation,
+        id: by.clone(),
+    });
+    let sequence = state.next_operation;
+    let ContextState {
+        bodies,
+        creation,
+        frames,
+        ..
+    } = state;
+    for id in bodies_changed {
+        if let Some(body) = bodies.get_mut(id) {
+            body.meta.last_modified_by = by.clone();
+        }
+        creation.mark_modified(
+            *id,
+            by,
+            sequence,
+            frames.last_mut().map(|frame| &mut frame.undo),
+        );
+    }
+}
+
 /// Name what an operation changed in a body, and mark the body changed.
 fn after_change(state: &mut ContextState, id: BodyId, by: &Id) -> Result<(), SmError> {
     state.clock = state.clock.saturating_add(1);
@@ -1586,6 +1713,7 @@ fn rollback(state: &mut ContextState) {
     let Some(frame) = state.frames.pop() else {
         return;
     };
+    state.operations.truncate(frame.operation_len);
     state.clock = state.clock.saturating_add(1);
     let generation = state.clock;
     for (id, snapshot) in frame.snapshots {
