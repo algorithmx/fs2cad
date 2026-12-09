@@ -176,13 +176,18 @@ impl Drop for SmBrep {
 }
 
 impl SmBrep {
-    unsafe fn from_raw(raw: *mut smlib_sys::SmShimBrep) -> Result<Self> {
+    pub(crate) unsafe fn from_raw(raw: *mut smlib_sys::SmShimBrep) -> Result<Self> {
         NonNull::new(raw)
             .map(|ptr| Self {
                 ptr,
                 _not_send_sync: PhantomData,
             })
             .ok_or_else(|| SmError::new(SmStatus::NullPointer, "SMLib returned null SmBrep"))
+    }
+
+    #[allow(dead_code, reason = "used by smlib submodules in M1.4/M1.5")]
+    pub(crate) fn as_ptr(&self) -> *mut smlib_sys::SmShimBrep {
+        self.ptr.as_ptr()
     }
 
     pub fn try_clone(&self) -> Result<Self> {
