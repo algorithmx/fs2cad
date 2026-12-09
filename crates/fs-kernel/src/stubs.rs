@@ -201,13 +201,6 @@ const QUERIES: &[Stub] = &[
         because: "No sheet metal can be in a context, so nothing is in its flat view.",
     },
     Stub {
-        name: "CONTAINED_IN_COMPOSITE",
-        answer: Answer::Absent,
-        flag: None,
-        until: "M1.4",
-        because: "`@opCreateCompositePart` is not built, so no body is in a composite part.",
-    },
-    Stub {
         name: "MODIFIABLE_ENTITY_FILTER",
         answer: Answer::Pass,
         flag: None,

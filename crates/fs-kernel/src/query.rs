@@ -343,6 +343,19 @@ impl<'a> Resolver<'a> {
             "CAP_ENTITY" => self.cap_entities(query),
             "TRACKING" => self.tracking(query),
             "ATTRIBUTE_FILTER" => self.attributes(query),
+            // The parts contained in the composite parts the subquery names:
+            // every constituent of a composite any of them belongs to. A body
+            // in no composite contributes nothing.
+            "CONTAINED_IN_COMPOSITE" => {
+                let entities = self.sub(query, "compositeParts")?;
+                let mut out = BTreeSet::new();
+                for entity in entities {
+                    if let Some(constituents) = self.context.composite_constituents(entity.body()) {
+                        out.extend(constituents.into_iter().map(EntityRef::Body));
+                    }
+                }
+                Ok(out.into_iter().collect())
+            }
             "BODY_TYPE" => {
                 let types = self
                     .body_types(query)?

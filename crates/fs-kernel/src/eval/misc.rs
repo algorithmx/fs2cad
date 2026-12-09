@@ -11,16 +11,11 @@ use super::{arguments, entities, thrown};
 
 /// The frame of a mate connector entity, where one is stored.
 ///
-/// `M1.4`'s `@opMateConnector` runs in parallel with this stage and owns the
-/// storage. The one-line integration hook: once `CadContext` exposes the
-/// stored frame (a `BodyKind::MateConnector` body with its `CoordSystem`),
-/// return it here and `@evMateConnector`, `@evPlane` and `@evAxis` light up
-/// for mate connectors with no further changes.
-pub(super) fn mate_connector_frame(
-    _context: &CadContext,
-    _entity: EntityRef,
-) -> Option<PlaneFrame> {
-    None
+/// `M1.4`'s `@opMateConnector` owns the storage: a construction point body
+/// carrying a `MateConnector` frame. Reading it here lights up
+/// `@evMateConnector` for the connectors a build made.
+pub(super) fn mate_connector_frame(context: &CadContext, entity: EntityRef) -> Option<PlaneFrame> {
+    context.mate_connector(entity.body())
 }
 
 /// `@evMateConnector(context, { "mateConnector" : Query })`: the

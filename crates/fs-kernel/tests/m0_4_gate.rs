@@ -718,11 +718,6 @@ const EXTRUDE_STUBS: [&str; 5] = [
     "SM_FLAT_FILTER",
 ];
 
-/// What `evArea` of the standard library rests on that is not built: besides
-/// the faces it is given, it asks for the faces of the constituents of
-/// composite parts among its entities, and a context has none.
-const AREA_STUB: &str = "CONTAINED_IN_COMPOSITE";
-
 /// The stubs of an extrude, and more.
 fn extrude_stubs(more: &[&str]) -> BTreeSet<String> {
     EXTRUDE_STUBS
@@ -812,9 +807,9 @@ fn a_cuboid_of_the_standard_library_is_a_box_of_the_exact_volume() {
     let status = fs_with(&mut loaded, &context, "statusOf", Value::from("cuboid"));
     assert_eq!(member(&status, "statusType").to_fs_string(), "OK");
     assert_eq!(ctx.open_features(), Vec::<fs_kernel::Id>::new());
-    // The build rested on nothing that is not built; only `evArea` above
-    // asked after composite parts, and a stub answered.
-    assert_eq!(stubs(&loaded.0), stub_set(&[AREA_STUB]));
+    // The build rested on nothing that is not built: `evArea` asks after the
+    // constituents of composite parts, and no body is in one.
+    assert_eq!(stubs(&loaded.0), stub_set(&[]));
 }
 
 #[test]
@@ -856,7 +851,7 @@ fn a_cylinder_of_the_standard_library_is_three_faces_two_edges_and_no_vertex() {
     assert_eq!(lengths(member(&the_box, "minCorner")), [-0.01, -0.01, 0.0]);
     assert_eq!(lengths(member(&the_box, "maxCorner")), [0.01, 0.01, 0.05]);
     // Nothing beyond what `evArea` rests on, as with the cuboid.
-    assert_eq!(stubs(&loaded.0), stub_set(&[AREA_STUB]));
+    assert_eq!(stubs(&loaded.0), stub_set(&[]));
 }
 
 #[test]
@@ -929,8 +924,8 @@ fn a_sketch_with_a_hole_extrudes_to_a_plate_as_analysis_says() {
     assert_eq!(ids(member(&facts, "sketchBodies")), ["JB5"]);
     assert_eq!(ids(member(&facts, "imprint")).len(), 1);
 
-    // The extrude rested on its stubs, and `evArea` on one more.
-    assert_eq!(stubs(&loaded.0), extrude_stubs(&[AREA_STUB]));
+    // The extrude rested on its stubs, and `evArea` on none.
+    assert_eq!(stubs(&loaded.0), extrude_stubs(&[]));
 }
 
 #[test]
@@ -955,7 +950,7 @@ fn a_boolean_of_the_standard_library_cuts_a_hole_through_a_plate() {
 
     assert_eq!(
         stubs(&loaded.0),
-        extrude_stubs(&["MODIFIABLE_ENTITY_FILTER", AREA_STUB])
+        extrude_stubs(&["MODIFIABLE_ENTITY_FILTER"])
     );
 }
 
@@ -978,7 +973,7 @@ fn a_plate_with_a_hole_is_cut_from_two_extruded_sketches_by_a_boolean() {
     assert_eq!(ctx.body_ids().len(), 7);
     assert_eq!(
         stubs(&loaded.0),
-        extrude_stubs(&["MODIFIABLE_ENTITY_FILTER", AREA_STUB])
+        extrude_stubs(&["MODIFIABLE_ENTITY_FILTER"])
     );
 }
 
@@ -1037,29 +1032,25 @@ fn a_union_leaves_tools_that_touch_no_target_as_their_own_bodies() {
 }
 
 #[test]
-fn a_cut_that_would_leave_its_target_in_two_lumps_is_not_built() {
+fn a_cut_that_leaves_its_target_in_two_lumps_is_built() {
     let _guard = kernel();
     let (mut loaded, context) = start();
     let ctx = cad(&context);
 
-    // The subtraction is `Unimplemented` (a body in two lumps is no body to
-    // keep), which no `try` swallows: the build stops with its feature open,
-    // and rolling it back puts everything as it was.
-    let error = call(
+    // `M1.4` splits a subtraction that disconnects its target into one body
+    // per lump; `M0.4` refused the cut outright. The lump identity and the
+    // `CopyOf` lineage of the pieces are gated by `m1_4_gate`.
+    call(
         &mut loaded.0,
         &loaded.1,
         "buildCutIntoTwo",
         vec![context.clone()],
     )
-    .expect_err("never returns: the error is not caught");
-    assert!(matches!(error.kind, ErrorKind::Unimplemented(_)), "{error}");
-    assert!(error.to_string().contains("separate lumps"), "{error}");
-    assert!(unhandled(&loaded.0).is_empty(), "answered, as not built");
-    // The two cuboids' features ended, but the cut's own and the one around
-    // it stay open: the error passed through both.
-    assert_eq!(ctx.open_features().len(), 2);
-    assert_eq!(cad_kernel(&loaded.0).abort_open_features(ctx), 2);
-    assert_eq!(ctx.body_ids().len(), 4, "the three planes and the origin");
+    .expect("the cut is built since M1.4");
+    assert!(unhandled(&loaded.0).is_empty(), "answered, as built");
+    assert!(ctx.open_features().is_empty(), "every feature ended");
+    // The three planes, the origin, and the two 10 mm pieces of the bar.
+    assert_eq!(ctx.body_ids().len(), 6);
     assert_eq!(ctx.snapshot_count(), 0);
 }
 
@@ -1272,27 +1263,28 @@ fn the_evaluators_measure_what_was_built() {
     let caught = fs(&mut loaded, &context, "nothingToEvaluate");
     assert_eq!(member(&caught, "vertex").as_bool(), Some(true));
     assert_eq!(member(&caught, "plane").as_bool(), Some(true));
-    // `evArea` above is the one evaluator that asked after a stub.
-    assert_eq!(stubs(&loaded.0), stub_set(&[AREA_STUB]));
+    // No evaluator above asked after anything that is not built.
+    assert_eq!(stubs(&loaded.0), stub_set(&[]));
 }
 
 #[test]
-fn the_plane_of_a_solid_face_is_not_built_and_try_cannot_swallow_it() {
+fn the_plane_of_a_solid_face_answers() {
     let _guard = kernel();
     let (mut loaded, context) = start();
     fs(&mut loaded, &context, "buildCuboid");
     let before = cad_kernel(&loaded.0).stubs_used();
 
-    let error = call(
+    // `M1.5` built `@evPlane` for the planar faces of solids, on the outward
+    // normal `M0-IR12` fixed; `M0.4` left it `Unimplemented`.
+    let answered = call(
         &mut loaded.0,
         &loaded.1,
         "planeOfASolidFace",
         vec![context.clone()],
     )
-    .expect_err("never returns: the error is not caught");
-    assert!(matches!(error.kind, ErrorKind::Unimplemented(_)), "{error}");
-    assert!(error.to_string().contains("orientation"), "{error}");
-    assert!(unhandled(&loaded.0).is_empty(), "answered, as not built");
+    .expect("the plane answers since M1.5");
+    assert_eq!(member(&answered, "caught").as_bool(), Some(false));
+    assert!(unhandled(&loaded.0).is_empty(), "answered, as built");
     // The evaluator rested on nothing beyond what the build did.
     assert_eq!(cad_kernel(&loaded.0).stubs_used(), before);
 }
@@ -1319,7 +1311,7 @@ fn a_builtin_that_is_not_built_stops_the_build_whatever_try_says() {
     )
     .expect_err("never returns: the error is not caught");
     assert!(matches!(error.kind, ErrorKind::Unimplemented(_)), "{error}");
-    assert_eq!(unhandled(&loaded.0), [("@evMateConnector".to_string(), 1)]);
+    assert_eq!(unhandled(&loaded.0), [("@alignCanonically".to_string(), 1)]);
 
     // The build stopped with the features open: nothing reached
     // `@abortFeature`. A build that ends so rolls them back itself.
@@ -1350,7 +1342,7 @@ fn a_builtin_that_is_not_built_stops_the_build_whatever_try_says() {
     assert_eq!(
         unhandled(&loaded.0),
         [
-            ("@evMateConnector".to_string(), 1),
+            ("@alignCanonically".to_string(), 1),
             ("@opFillet".to_string(), 1)
         ]
     );

@@ -434,12 +434,11 @@ fn every_audited_batch_stub_is_reached_through_std_and_counted_once() {
     assert_eq!(cad_kernel(&interp).stubs_used(), expected);
 
     let registered: Vec<&str> = fs_kernel::stubs::all().map(|stub| stub.name).collect();
-    assert_eq!(registered.len(), 21);
+    assert_eq!(registered.len(), 20);
     for (name, _) in &expected {
         assert!(registered.contains(&name.as_str()), "unregistered {name}");
     }
     for kept in [
-        "CONTAINED_IN_COMPOSITE",
         "MESH_GEOMETRY_FILTER",
         "MODIFIABLE_ENTITY_FILTER",
         "SM_FLAT_FILTER",
