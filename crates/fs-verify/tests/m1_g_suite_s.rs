@@ -382,16 +382,12 @@ export function build(context is Context)
 }
 "#;
 
-/// Case 6 — Symmetric (midplane) extrude: a 20x20 mm square, full depth 10 mm, so
-/// the solid straddles the sketch plane, z in [-5, 5] mm.
-/// V = 0.02^2*0.01; A = 2*0.02^2 + 4*0.02*0.01.
-/// NOTE: this is the start/end-bound form std's own `extrudeCommon.fs` maps a
-/// symmetric extrude to (startBound BLIND, startDepth -depth/2, endDepth
-/// +depth/2). The std `extrude` feature itself cannot be used here: it leaves
-/// `symmetric : true` in the map it hands `@opExtrude`, and the kernel's
-/// (undocumented, not in geomOperations.fs's opExtrude contract) `symmetric`
-/// handling halves the already-halved depth again — an interface request in
-/// the M1.G handoff.
+/// Case 6 — Symmetric (midplane) extrude through the real std feature: a
+/// 20x20 mm square, full depth 10 mm, so the solid straddles the sketch
+/// plane, z in [-5, 5] mm. V = 0.02^2*0.01; A = 2*0.02^2 + 4*0.02*0.01.
+/// The std's `extrudeCommon.fs` maps `symmetric : true` onto start/end
+/// bounds before `@opExtrude`; the kernel must not halve them again (this
+/// case caught exactly that double-halving — fixed in WORKLOG #023).
 const S06_SYMMETRIC: &str = r#"
 import(path : "onshape/std/geometry.fs", version : "");
 export function build(context is Context)
@@ -400,14 +396,11 @@ export function build(context is Context)
     const sketch1 = newSketchOnPlane(context, id + "sketch1", { "sketchPlane" : XY_PLANE });
     skRectangle(sketch1, "rectangle1", { "firstCorner" : vector(0, 0) * millimeter, "secondCorner" : vector(20, 20) * millimeter });
     skSolve(sketch1);
-    opExtrude(context, id + "extrude1", {
+    extrude(context, id + "extrude1", {
                 "entities" : qSketchRegion(id + "sketch1"),
-                "direction" : vector(0, 0, 1),
                 "endBound" : BoundingType.BLIND,
-                "endDepth" : 5 * millimeter,
-                "startBound" : BoundingType.BLIND,
-                "startDepth" : -5 * millimeter,
-                "isStartBoundOpposite" : false
+                "depth" : 10 * millimeter,
+                "symmetric" : true
             });
 }
 "#;
@@ -499,9 +492,10 @@ export function build(context is Context)
 /// A = a^2 + b^2 + 2(a+b) h / cos(10 deg). The tapered sides are B-spline
 /// surfaces in SMLib (probed), so the STEP path exercises the B-spline
 /// surface conversion. Built through `@opExtrude` directly (the M1.4 gate's
-/// form): the std `extrude` feature's draft path needs the `DEPENDENCY` query
-/// type, which the kernel does not implement — an interface request in the
-/// M1.G handoff.
+/// form): the std `extrude` feature drafts by an `@opDraft` follow-up
+/// (extrude.fs: draftExtrudeBody -> createNeutralPlane -> applyDraft), which
+/// first needs the `DEPENDENCY` query type (M2.6) and then `@opDraft`
+/// (M2.2) — both beyond M1.
 const S10_DRAFT: &str = r#"
 import(path : "onshape/std/geometry.fs", version : "");
 export function build(context is Context)
@@ -673,8 +667,8 @@ export function build(context is Context)
 /// 20 mm deep, 10 degrees — a real conical side face (non-zero semi-angle) in
 /// SMLib. Frustum: r_top = R - h tan(10 deg);
 /// V = pi h/3 (R^2 + R r + r^2); A = pi (R + r) h/cos(10 deg) + pi (R^2 + r^2).
-/// Through `@opExtrude` directly, as case 10 (the std draft path needs the
-/// unimplemented DEPENDENCY query type).
+/// Through `@opExtrude` directly, as case 10: the std draft path needs the
+/// `DEPENDENCY` query type (M2.6) and `@opDraft` (M2.2), both beyond M1.
 const S18_DRAFTED_CYLINDER: &str = r#"
 import(path : "onshape/std/geometry.fs", version : "");
 export function build(context is Context)
