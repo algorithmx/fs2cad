@@ -324,12 +324,13 @@ impl Resolver<'_> {
                     .ok_or_else(|| Error::type_error("an attribute `name` must be a string"))
             })
             .transpose()?;
-        let pattern = query
-            .get(&Value::from("valueToMatchExactly"))
-            .or_else(|| query.get(&Value::from("attributePattern")));
+        let (pattern, exact) = match query.get(&Value::from("valueToMatchExactly")) {
+            Some(exact_value) => (Some(exact_value), true),
+            None => (query.get(&Value::from("attributePattern")), false),
+        };
         let found: BTreeSet<EntityRef> = self
             .context
-            .entities_with_attribute(name.as_deref(), pattern.as_ref())
+            .entities_with_attribute(name.as_deref(), pattern.as_ref(), exact)
             .into_iter()
             .collect();
         if query.get(&Value::from("subquery")).is_some() {

@@ -918,14 +918,14 @@ impl CadContext {
         }
     }
 
-    /// Attribute query hook, wired to the attribute store by M1.6.
+    /// Live entities carrying a named or legacy attribute (wired to M1.6's store).
     pub(crate) fn entities_with_attribute(
         &self,
         name: Option<&str>,
         pattern: Option<&Value>,
+        exact: bool,
     ) -> Vec<EntityRef> {
-        let _ = (name, pattern);
-        Vec::new()
+        crate::attrs::matching_entities(self, name, pattern, exact)
     }
 
     /// The entities of `kind` that `feature` created, or that an operation
@@ -1007,16 +1007,6 @@ impl CadContext {
             custom_id.map(str::to_string),
         );
         crate::attrs::properties_on(self, entity).get(&key).cloned()
-    }
-
-    /// Live entities with a named attribute or a matching legacy attribute.
-    #[allow(dead_code, reason = "M1.2 wires ATTRIBUTE queries to this accessor")]
-    pub(crate) fn entities_matching_attribute(
-        &self,
-        name: Option<&str>,
-        pattern: Option<&Value>,
-    ) -> Vec<EntityRef> {
-        crate::attrs::matching_entities(self, name, pattern)
     }
 
     pub fn pattern_data(&self, id: &[String]) -> Option<Value> {

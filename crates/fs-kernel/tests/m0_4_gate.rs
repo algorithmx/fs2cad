@@ -708,22 +708,15 @@ const PLATE: (f64, f64) = (
 const PLATE_BOX: ([f64; 3], [f64; 3]) = ([0.0; 3], [0.1, 0.06, 0.01]);
 
 /// What an extrude of the standard library rests on that is not built: its
-/// manipulators, its sheet-metal checks, and the answers it takes for granted
-/// outside a feature pattern and without a tolerant parameter
-/// (`extrude.fs`).
-const EXTRUDE_STUBS: [&str; 7] = [
+/// manipulators, its sheet-metal checks, and tolerant parameter metadata
+/// (`extrude.fs`; pattern transforms were promoted to real in M1.6).
+const EXTRUDE_STUBS: [&str; 5] = [
     "@addManipulators",
-    "@getRemainderPatternTransform",
     "@getTolerantParameterIds",
-    "@isInFeaturePattern",
     "@queryContainsFlattenedSheetMetal",
     "MESH_GEOMETRY_FILTER",
     "SM_FLAT_FILTER",
 ];
-
-/// What a boolean of the standard library rests on, beyond an extrude: no
-/// attribute being on a context to preserve.
-const BOOLEAN_STUB: &str = "@getAttributes";
 
 /// What `evArea` of the standard library rests on that is not built: besides
 /// the faces it is given, it asks for the faces of the constituents of
@@ -962,7 +955,7 @@ fn a_boolean_of_the_standard_library_cuts_a_hole_through_a_plate() {
 
     assert_eq!(
         stubs(&loaded.0),
-        extrude_stubs(&[BOOLEAN_STUB, "MODIFIABLE_ENTITY_FILTER", AREA_STUB])
+        extrude_stubs(&["MODIFIABLE_ENTITY_FILTER", AREA_STUB])
     );
 }
 
@@ -985,7 +978,7 @@ fn a_plate_with_a_hole_is_cut_from_two_extruded_sketches_by_a_boolean() {
     assert_eq!(ctx.body_ids().len(), 7);
     assert_eq!(
         stubs(&loaded.0),
-        extrude_stubs(&[BOOLEAN_STUB, "MODIFIABLE_ENTITY_FILTER", AREA_STUB])
+        extrude_stubs(&["MODIFIABLE_ENTITY_FILTER", AREA_STUB])
     );
 }
 
@@ -1038,12 +1031,9 @@ fn a_union_leaves_tools_that_touch_no_target_as_their_own_bodies() {
         "the three planes, the origin, three cubes"
     );
     // The primitives' extrudes rest on nothing of their own; the boolean
-    // on no attribute being on a context, and every body passing the
-    // modifiable filter.
-    assert_eq!(
-        stubs(&loaded.0),
-        stub_set(&[BOOLEAN_STUB, "MODIFIABLE_ENTITY_FILTER"])
-    );
+    // rests only on every body passing the modifiable filter (`@getAttributes`
+    // was promoted to real in M1.6).
+    assert_eq!(stubs(&loaded.0), stub_set(&["MODIFIABLE_ENTITY_FILTER"]));
 }
 
 #[test]

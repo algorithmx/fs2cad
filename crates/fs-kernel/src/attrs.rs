@@ -174,12 +174,16 @@ fn entity_matches(
     entity: EntityRef,
     name: Option<&str>,
     pattern: Option<&Value>,
+    exact: bool,
 ) -> bool {
     attributes_on(context, entity).iter().any(|(key, value)| {
         if value.is_undefined() {
             return false;
         }
         match (key, name, pattern) {
+            (AttributeKey::Named(actual), Some(expected), Some(pat)) if exact => {
+                actual == expected && value == pat
+            }
             (AttributeKey::Named(actual), Some(expected), pattern) => {
                 actual == expected && named_matches(pattern, value)
             }
@@ -575,14 +579,14 @@ pub(crate) fn unique_attributes(
 }
 
 /// Every live entity carrying the requested named or legacy attribute.
-#[allow(dead_code, reason = "called by the M1.2 ATTRIBUTE query seam")]
 pub(crate) fn matching_entities(
     context: &CadContext,
     name: Option<&str>,
     pattern: Option<&Value>,
+    exact: bool,
 ) -> Vec<EntityRef> {
     all_entities(context)
         .into_iter()
-        .filter(|entity| entity_matches(context, *entity, name, pattern))
+        .filter(|entity| entity_matches(context, *entity, name, pattern, exact))
         .collect()
 }
