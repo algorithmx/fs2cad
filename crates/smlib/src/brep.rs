@@ -69,7 +69,7 @@ impl CurveInput {
         }
     }
 
-    fn to_ffi(&self) -> FfiCurveInput {
+    pub(crate) fn to_ffi(&self) -> FfiCurveInput {
         let mut raw = smlib_sys::SmShimCurveInput::default();
         let mut points = Vec::new();
         let mut parameters = Vec::new();
@@ -185,7 +185,7 @@ impl SmBrep {
             .ok_or_else(|| SmError::new(SmStatus::NullPointer, "SMLib returned null SmBrep"))
     }
 
-    #[allow(dead_code, reason = "used by smlib submodules in M1.4/M1.5")]
+    /// The raw handle, for the FFI wrappers in [`crate::ops`].
     pub(crate) fn as_ptr(&self) -> *mut smlib_sys::SmShimBrep {
         self.ptr.as_ptr()
     }

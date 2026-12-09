@@ -211,6 +211,30 @@ pub struct SketchOrigin {
     pub plane: PlaneFrame,
 }
 
+/// A mate connector: a coordinate system in the context (`coordSystem.fs`),
+/// held on a construction point body (`geomOperations.fs`: "currently it is
+/// a special type of point body").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MateConnector {
+    /// The connector's frame: `origin`, `xAxis`, and `zAxis` as the normal.
+    pub frame: PlaneFrame,
+    /// The body the connector is owned by, when one was given: it moves with
+    /// its owner in an assembly.
+    pub owner: Option<BodyId>,
+}
+
+/// A composite part (`compositePart.fs`): a named group of bodies. A closed
+/// one consumes its constituents, which then are not to be selected on their
+/// own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompositePart {
+    /// The constituent bodies, in query order.
+    pub bodies: Vec<BodyId>,
+    pub closed: bool,
+    /// The operation that created the composite.
+    pub created_by: Id,
+}
+
 /// A region a sketch enclosed: the curves that bound it, in world space and
 /// as [`smlib`] takes them. The first loop is the outside boundary, going
 /// counterclockwise seen from the face's normal; the others are holes.
@@ -236,6 +260,8 @@ pub struct BodyOptions {
     pub sketch: Option<SketchOrigin>,
     /// The boundary of a sketch region, for `opExtrude`.
     pub region: Option<Rc<Region>>,
+    /// Set for the point body a mate connector is (`opMateConnector`).
+    pub mate_connector: Option<MateConnector>,
 }
 
 /// What SMLib measures for each face of a body, by the face's tag. SMLib
@@ -440,6 +466,7 @@ struct BodyMeta {
     construction: bool,
     sketch: Option<SketchOrigin>,
     region: Option<Rc<Region>>,
+    mate_connector: Option<MateConnector>,
 }
 
 impl BodyMeta {
@@ -460,6 +487,7 @@ impl BodyMeta {
             construction: options.construction,
             sketch: options.sketch.clone(),
             region: options.region.clone(),
+            mate_connector: options.mate_connector,
         }
     }
 }
@@ -560,6 +588,9 @@ pub(crate) struct Metadata {
     pub properties: crate::attrs::PropertyStore,
     pub variables: crate::attrs::VariableStore,
     pub patterns: crate::patterns::PatternStore,
+    /// Composite parts by the id of the operation that created them. Kept in
+    /// the metadata so a feature frame rolls them back like everything else.
+    pub composites: BTreeMap<Id, CompositePart>,
 }
 
 struct ContextState {
@@ -759,6 +790,29 @@ impl CadContext {
     /// The plane a construction plane body was made from.
     pub fn plane(&self, id: BodyId) -> Option<PlaneFrame> {
         self.state.borrow().bodies.get(&id)?.meta.plane
+    }
+
+    /// The frame of the mate connector a body is (`opMateConnector`). `None`
+    /// for any other body.
+    pub fn mate_connector(&self, id: BodyId) -> Option<PlaneFrame> {
+        self.state
+            .borrow()
+            .bodies
+            .get(&id)?
+            .meta
+            .mate_connector
+            .map(|connector| connector.frame)
+    }
+
+    /// The body a mate connector is owned by, when one was given.
+    pub fn mate_connector_owner(&self, id: BodyId) -> Option<BodyId> {
+        self.state
+            .borrow()
+            .bodies
+            .get(&id)?
+            .meta
+            .mate_connector?
+            .owner
     }
 
     /// Whether the body is construction geometry (`ConstructionObject`):
@@ -1011,6 +1065,58 @@ impl CadContext {
 
     pub fn pattern_data(&self, id: &[String]) -> Option<Value> {
         self.with_metadata(|metadata| metadata.patterns.data.get(id).cloned())
+    }
+
+    // ------------------------------------------------------------------
+    // Composite parts
+    // ------------------------------------------------------------------
+
+    /// Record a composite part created by `by`. The constituents stay in the
+    /// context; a closed composite only marks them as consumed.
+    pub(crate) fn add_composite(&self, by: Id, bodies: Vec<BodyId>, closed: bool) {
+        self.with_metadata_mut(|metadata| {
+            metadata.composites.insert(
+                by.clone(),
+                CompositePart {
+                    bodies,
+                    closed,
+                    created_by: by,
+                },
+            );
+        });
+    }
+
+    /// Every composite part, by the id that created it, in id order.
+    pub fn composites(&self) -> Vec<(Id, CompositePart)> {
+        self.with_metadata(|metadata| {
+            metadata
+                .composites
+                .iter()
+                .map(|(id, part)| (id.clone(), part.clone()))
+                .collect()
+        })
+    }
+
+    /// The constituents of the composite part `body` belongs to, or that it
+    /// is a constituent of — `None` when the body is in no composite.
+    pub fn composite_constituents(&self, body: BodyId) -> Option<Vec<BodyId>> {
+        self.with_metadata(|metadata| {
+            metadata
+                .composites
+                .values()
+                .find(|part| part.bodies.contains(&body))
+                .map(|part| part.bodies.clone())
+        })
+    }
+
+    /// Whether the body is a constituent of some composite part.
+    pub fn is_in_composite(&self, body: BodyId) -> bool {
+        self.with_metadata(|metadata| {
+            metadata
+                .composites
+                .values()
+                .any(|part| part.bodies.contains(&body))
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1355,6 +1461,57 @@ impl CadContext {
         Ok(id)
     }
 
+    /// Copy a body, as `opPattern` does for each pattern instance: the same
+    /// geometry (moved by `transform` when one is given), the same kind of
+    /// body, and the same body options. The copy's entities carry the
+    /// source's tags into the context, so their creation records come out
+    /// `CopyOf` the source's and attribute reads follow the lineage
+    /// (ADR-015, ADR-029). Body-level attributes and properties, which are
+    /// keyed by the body itself rather than by a tag, do not follow the
+    /// lineage; `opPattern` copies what it can of them itself.
+    pub fn copy_body(
+        &self,
+        source: BodyId,
+        created_by: Id,
+        transform: Option<&[f64; 16]>,
+    ) -> Result<BodyId, SmError> {
+        let (options, mut geometry) = {
+            let state = self.state.borrow();
+            let body = state
+                .bodies
+                .get(&source)
+                .ok_or_else(|| invalid(format!("{source} is not in the context")))?;
+            let options = BodyOptions {
+                plane: body.meta.plane,
+                construction: body.meta.construction,
+                sketch: body.meta.sketch.clone(),
+                region: body.meta.region.clone(),
+                mate_connector: body.meta.mate_connector,
+            };
+            let geometry = match &body.geometry {
+                BodyGeometry::Brep(brep) => NewBody::Brep(brep.try_clone()?),
+                BodyGeometry::Point { position, .. } => NewBody::Point {
+                    position: *position,
+                },
+            };
+            (options, geometry)
+        };
+        if let (Some(matrix), NewBody::Brep(brep)) = (transform, &mut geometry) {
+            brep.transform_4x4(matrix)?;
+        }
+        let copy = self.add_body_with(created_by, options, geometry)?;
+        if let Some(matrix) = transform {
+            // What the context keeps besides the geometry moves with it. A
+            // copy that cannot take the transform is not left behind.
+            let mut state = self.state.borrow_mut();
+            if let Err(error) = transform_meta(&mut state, copy, matrix) {
+                state.bodies.remove(&copy);
+                return Err(error);
+            }
+        }
+        Ok(copy)
+    }
+
     /// Change a body in place. The body is copied into every open feature
     /// that needs it before `edit` runs; entities the change made or split
     /// are named after it. `edit` must not call back into FeatureScript.
@@ -1476,9 +1633,10 @@ impl CadContext {
         let touched = state.clock;
         let named = result.map_err(BooleanError::Sm).and_then(|()| {
             // SMLib is content to cut a body away entirely, or to find that
-            // the bodies share nothing. What is left is no body to keep.
+            // the bodies share nothing. What is left is no body to keep. A
+            // wire result has no faces but is still a body.
             let snapshot = worked.brep.inspect(false).map_err(BooleanError::Sm)?;
-            if snapshot.faces.is_empty() {
+            if snapshot.faces.is_empty() && snapshot.edges.is_empty() {
                 return Err(BooleanError::Sm(invalid(
                     "the boolean operation left nothing of the body",
                 )));
@@ -1851,6 +2009,12 @@ fn transform_meta(state: &mut ContextState, id: BodyId, matrix: &[f64; 16]) -> R
     };
     if let Some(frame) = body.meta.plane {
         body.meta.plane = Some(transform_plane(frame, matrix)?);
+    }
+    if let Some(connector) = &body.meta.mate_connector {
+        body.meta.mate_connector = Some(MateConnector {
+            frame: transform_plane(connector.frame, matrix)?,
+            ..*connector
+        });
     }
     if let Some(sketch) = &body.meta.sketch {
         body.meta.sketch = Some(SketchOrigin {

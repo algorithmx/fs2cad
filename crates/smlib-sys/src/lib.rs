@@ -13,6 +13,7 @@
 #![allow(non_camel_case_types)]
 
 pub mod eval;
+pub mod ops;
 
 use std::os::raw::c_char;
 
